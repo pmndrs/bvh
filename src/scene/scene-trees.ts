@@ -1400,13 +1400,14 @@ export class SceneTrees {
             this.forgetTree(mesh);
         }
         if (state.vertices && this.positions) this.releasePositionsAtUpdate.push(state.vertices);
+        // A reshaped mesh's older positions, which its placed tree read (replaceMesh).
+        for (const range of this.olderPositions.get(mesh) ?? []) this.releasePositionsAtUpdate.push(range);
+        this.olderPositions.delete(mesh);
         this.deforming?.meshRemoved(mesh);
         this.pendingCpuPoses.delete(mesh);
         this.meshes.delete(mesh);
         this.newMeshes = this.newMeshes.filter((slot) => slot !== mesh);
         this.retiredGenerations.set(mesh, state.generation);
-        for (const range of this.olderPositions.get(mesh) ?? []) this.releasePositionsAtUpdate.push(range);
-        this.olderPositions.delete(mesh);
         this.meshSlots.give(mesh);
         this.cpuTopLevelStale = true;
         this.reconcileReserve();
