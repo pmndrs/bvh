@@ -20,6 +20,14 @@
  *   Node and triangle buffers grow by doubling (growable-storage.ts); a
  *   growth bumps {@link SceneTrees.version}, so bind groups are made again
  *   (nothing recompiles).
+ * - **New geometry for a mesh** ({@link SceneTrees.replaceMesh},
+ *   pmndrs/bvh#9), as ddgi re-uploads a mesh slot: the mesh's generation is
+ *   bumped and its builds start at the next update, as a new mesh's do. Its
+ *   instances are untouched, and rays keep seeing its current tree until the
+ *   new version's first tree is placed, in place of it: only the mesh's range
+ *   and its mesh-table entry change, so the top level needs no new shape. A
+ *   tree of an older version that comes late is dropped by its generation;
+ *   a mesh reshaped again while its builds run keeps only its newest version.
  * - **The top level** is `GpuTopLevel` (refit on the GPU, shapes from a
  *   worker) on a device with subgroups, and the CPU top level
  *   (`buildTopLevel`, rebuilt on this thread when something changed) without.
@@ -31,14 +39,6 @@
  *   runs on the main thread), unless the app gave the groups' trees
  *   ({@link SceneTrees.placeMergedTrees}: a movable scene file's). Merged
  *   instances never move: moving, hiding, re-masking or removing one throws.
- * - **New geometry for a mesh** ({@link SceneTrees.replaceMesh},
- *   pmndrs/bvh#9), as ddgi re-uploads a mesh slot: the mesh's generation is
- *   bumped and its builds start at the next update, as a new mesh's do. Its
- *   instances are untouched, and rays keep seeing its current tree until the
- *   new version's first tree is placed, in place of it: only the mesh's range
- *   and its mesh-table entry change, so the top level needs no new shape. A
- *   tree of an older version that comes late is dropped by its generation;
- *   a mesh reshaped again while its builds run keeps only its newest version.
  *
  * **GPU build outputs** (`gpuTreeOutputs`, the P9 peak-memory lever):
  *

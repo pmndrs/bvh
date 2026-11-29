@@ -32,6 +32,11 @@ trees.removeMesh(lampMesh); // a mesh no instance uses; its build is cancelled o
 
 Without `subgroups`, the top level is the CPU one, rebuilt on the calling thread when something changed.
 
+## Merged instances can't change
+
+An instance merged by `mergeStaticInstances` is baked into a world-space mesh. Moving, hiding, re-masking or removing
+it throws. Leave instances that may change out of the merge (`static: false`). See [Merged static instances](/scenes/merged-static).
+
 ## New geometry for a mesh
 
 `replaceMesh(mesh, geometry, options)` gives an existing mesh new geometry: another shape, another triangle count. The
@@ -63,11 +68,6 @@ trees.replaceMesh(cabinet, openCabinet);
 - **Merged static instances.** A mesh merged away into a static group refuses new geometry: its instances are baked into
   the group. Add instances of a mesh you will reshape with `static: false`. Before the first update, a reshaped mesh
   merges with its new geometry.
-
-## Merged instances can't change
-
-An instance merged by `mergeStaticInstances` is baked into a world-space mesh. Moving, hiding, re-masking or removing
-it throws. Leave instances that may change out of the merge (`static: false`). See [Merged static instances](/scenes/merged-static).
 
 ## Bind groups
 
