@@ -3,6 +3,15 @@
 The release workflow uses the section for the version it publishes as that GitHub Release's notes. A version with no
 section here gets GitHub's generated notes instead. The longer story, by date, is in [HISTORY.md](HISTORY.md).
 
+## Unreleased
+
+- **New geometry for a mesh** ([#9](https://github.com/pmndrs/bvh/issues/9)): `SceneTrees.replaceMesh(mesh, geometry,
+  options)` reshapes an existing mesh in place, as ddgi re-uploads a mesh slot. Its instances stay; rays see its current
+  tree until the new geometry's first tree is placed (`onTree` with `reshaped: true`), and the top level keeps its
+  shape. Late trees of older geometry are dropped by their generation, a mesh reshaped again while it builds keeps only
+  its newest geometry, and a deforming mesh's refit takes the new tree's shape. Meshes merged away into static groups
+  refuse it.
+
 ## 0.1.1
 
 Fixes from pmndrs/gi's and the path tracer's move onto 0.1.0.

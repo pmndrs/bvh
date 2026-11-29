@@ -28,8 +28,41 @@ trees.removeMesh(lampMesh); // a mesh no instance uses; its build is cancelled o
 - **`setInstance`** changes `visible`, `contributesToGi`, `mask` or `material`.
 - **Removing** an instance frees its record. Removing a mesh that no instance uses frees its tree's range and cancels or
   ignores its build.
+- **New geometry for a mesh** (`replaceMesh`): see below.
 
 Without `subgroups`, the top level is the CPU one, rebuilt on the calling thread when something changed.
+
+## New geometry for a mesh
+
+`replaceMesh(mesh, geometry, options)` gives an existing mesh new geometry: another shape, another triangle count. The
+mesh keeps its handle, and its instances are untouched.
+
+{/* snippet: replace-mesh */}
+```ts
+const cabinet = trees.addMesh(closedCabinet);
+trees.addInstance({ mesh: cabinet, objectToWorld: matrix });
+
+// Later: new geometry for the same handle. Its instances stay; rays see the closed cabinet
+// until the open one's first tree is placed, at a later update (onTree: reshaped: true).
+trees.replaceMesh(cabinet, openCabinet);
+```
+
+- **Rays keep seeing the old tree** until the new geometry's first tree is placed, and see the new one from the update
+  that places it. Its builds start at the next update, as a new mesh's do (GPU first, then tinybvh's).
+- **The top level keeps its shape.** Only the mesh's range and its mesh-table entry change. `whenBuilt` and `building`
+  wait for the new tree, as for a new mesh.
+- **Events** are those of any placement. `onBuild` reports the new geometry's builds. `onTree` reports its first tree
+  with `reshaped: true`, and `replaced` names the old geometry's tree. `onTrianglesWritten` names its records.
+- **Late trees of the old geometry are dropped.** Its tinybvh build is cancelled, and its GPU tree is dropped when it
+  comes (`onBuild`: `'cancelled'`). A mesh reshaped again before its new tree is placed keeps only its newest geometry.
+- **A deforming mesh stays deforming.** `options.deforming` may give a new deform box; without it, the new geometry's
+  box is used. The refit takes the new tree's shape once it is placed. Poses given from `replaceMesh` on are for the new
+  geometry, and the old tree keeps its last pose until then.
+- **Indexed scenes** keep the old geometry's positions until the new tree is placed. With `positionsBuffer`, give
+  `vertexBase` as in `addMesh`, and keep the old vertices where they are until `onTree` reports the new tree.
+- **Merged static instances.** A mesh merged away into a static group refuses new geometry: its instances are baked into
+  the group. Add instances of a mesh you will reshape with `static: false`. Before the first update, a reshaped mesh
+  merges with its new geometry.
 
 ## Merged instances can't change
 

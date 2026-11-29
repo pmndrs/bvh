@@ -166,7 +166,7 @@ On by default since 2026-11-13 in `SceneTrees` and `buildTraceScene`, but it onl
 
 | ddgi | `@pmndrs/bvh` |
 | --- | --- |
-| `meshesUploaded` / `meshesRemoved` | `addMesh(geometry, { deforming })` / `removeMesh(mesh)` |
+| `meshesUploaded` / `meshesRemoved` | `addMesh(geometry, { deforming })` / `removeMesh(mesh)`; a slot uploaded again (reshaped) is `replaceMesh(mesh, geometry)` |
 | scene-copy instances, `setTransform`, visibility | `addInstance`, `setTransform`, `setInstance({ visible, contributesToGi, mask, material })`, `removeInstance` |
 | `meshesPosed` with `deformBounds` | `setPose(mesh, vertices)`, `deforming: { bounds }` |
 | `update(encoder, upload)` | `update(encoder)` |

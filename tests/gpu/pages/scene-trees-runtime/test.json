@@ -1,4 +1,4 @@
 {
-    "description": "SceneTrees at run time: meshes and instances added (GPU trees at run time, then tinybvh), moved, hidden, re-masked, re-materialed and removed (one mesh while its builds run) over eight rounds, with merged static groups from the load; the GPU walk on the GPU top level must match the CPU-assembled scene after each round's first trees and once settled, and merged instances must refuse changes.",
+    "description": "SceneTrees at run time: meshes and instances added (GPU trees at run time, then tinybvh), moved, hidden, re-masked, re-materialed and removed (one mesh while its builds run) over eight rounds, with merged static groups from the load; the GPU walk on the GPU top level must match the CPU-assembled scene after each round's first trees and once settled, and merged instances must refuse changes. Each round also reshapes one mesh with instances (replaceMesh, pmndrs/bvh#9): the walk must see its old shape until its new tree is placed, then the new one.",
     "timeoutMs": 300000
 }

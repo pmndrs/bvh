@@ -63,6 +63,7 @@ and `whenRefined()` never resolve if no update comes. Call `update` once after a
 then await. A frame loop that already runs needs nothing extra; a page that awaits before its first frame hangs.
 
 `onTree` reports every placement: the mesh, `builtBy` (`'gpu'` or `'tinybvh'`), `replaced` (`'gpu'` for a swap),
+`reshaped` (the first tree of [new geometry](/scenes/runtime-changes#new-geometry-for-a-mesh), in place of the old one's),
 `fallbackReason` and the milliseconds since the update that started it.
 
 ## Build events
