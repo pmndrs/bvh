@@ -14,6 +14,13 @@
  *
  * Then instances move, hide and go away: checked after the refit alone (the
  * removed ones are empty records until the next shape) and after the new shape.
+ *
+ * Every check runs twice: on the top level that keeps its own table, and on
+ * one whose instances live in a host table of another layout, read through an
+ * instance source's WGSL (pmndrs/bvh#10, tests/support/host-instance-table.ts).
+ * The host writes its own table; that top level gets only `instancesChanged`
+ * and `instanceSetChanged`, and its records must be the CPU top level's bit
+ * for bit too.
  */
 
 import { GpuTopLevel, type GpuTopLevelInstance } from '../../../../src/trace/top-level-gpu.ts';
@@ -23,6 +30,7 @@ import { createTinyBvhBuilder } from '../../../../src/tinybvh.ts';
 import { createRandom, randomAffine, randomRays, randomTriangleSoup, tessellatedQuad } from '../../../../src/trace/oracle-fixtures.ts';
 import { INSTANCE_RECORD_WORDS, INSTANCE_WORD, TOP_LEVEL_HEADER_WORDS } from '../../../../src/gpu-layout.ts';
 import { TraceBatchKernel, type TraceSceneBuffers } from '../../../../src/trace/trace-gpu.ts';
+import { HostInstanceTable } from '../../../support/host-instance-table.ts';
 import { assert, runGpuTest } from '../../client.ts';
 import { compareWithReference, readBuffer, readScene, traceOnGpu } from '../../scene-check.ts';
 
@@ -47,9 +55,16 @@ await runGpuTest(
         const triangles = storage('triangles', placed.triangles);
 
         const top = new GpuTopLevel(device, { label: 'page', diagnostics: true });
+        // The same instances in a host table, read through an instance source.
+        const host = new HostInstanceTable(device, INSTANCES);
+        const sourced = new GpuTopLevel(device, { label: 'page sourced', diagnostics: true, instanceSource: host.source() });
         const kernel = await TraceBatchKernel.create(device, { nodeFormat: 'f32' });
-        await top.prepare();
-        meshes.forEach((mesh, index) => top.setMeshTree(index, { nodeOffset: placed.meshes[index].nodeOffset, triangleOffset: placed.meshes[index].triangleOffset, bounds: mesh.bounds }));
+        await Promise.all([top.prepare(), sourced.prepare()]);
+        meshes.forEach((mesh, index) => {
+            const tree = { nodeOffset: placed.meshes[index].nodeOffset, triangleOffset: placed.meshes[index].triangleOffset, bounds: mesh.bounds };
+            top.setMeshTree(index, tree);
+            sourced.setMeshTree(index, tree);
+        });
 
         const instances = new Map<number, GpuTopLevelInstance>();
         for (let slot = 0; slot < INSTANCES; slot++) {
@@ -64,13 +79,20 @@ await runGpuTest(
             };
             instances.set(slot, instance);
             top.setInstance(slot, instance);
+            host.write(slot, instance);
         }
 
+        // The host's changes since the last frame, for the sourced top level: the other one learns them from setInstance.
+        let hostChanges = { instancesChanged: false, instanceSetChanged: true };
         const frame = () => {
             const encoder = device.createCommandEncoder({ label: 'page frame' });
-            top.update(encoder, { deepestMesh: placed.maxMeshDepth || Math.max(...meshes.map((mesh) => mesh.maxDepth)) });
+            const deepestMesh = placed.maxMeshDepth || Math.max(...meshes.map((mesh) => mesh.maxDepth));
+            top.update(encoder, { deepestMesh });
+            sourced.update(encoder, { deepestMesh, ...hostChanges });
+            hostChanges = { instancesChanged: false, instanceSetChanged: false };
             device.queue.submit([encoder.finish()]);
         };
+        const bothIdle = () => Promise.all([top.whenIdle(), sourced.whenIdle()]);
         const reference = (): TraceSceneData =>
             assembleTraceScene(
                 meshes,
@@ -93,6 +115,10 @@ await runGpuTest(
         const failures: string[] = [];
         const results: Record<string, unknown> = {};
         const check = async (stage: string, checkRecords: boolean) => {
+            await checkTopLevel(top, stage, checkRecords);
+            await checkTopLevel(sourced, `${stage} (instance source)`, checkRecords);
+        };
+        const checkTopLevel = async (top: GpuTopLevel, stage: string, checkRecords: boolean) => {
             await device.queue.onSubmittedWorkDone();
             const expected = reference();
             const gpuScene = await readScene(device, { nodes, triangles, topLevel: top.buffer }, { nodeFormat: 'f32' });
@@ -137,46 +163,64 @@ await runGpuTest(
         };
 
         frame();
-        await top.whenIdle();
+        await bothIdle();
         frame();
         assert(top.instanceCount === INSTANCES, `the shape holds ${top.instanceCount} records, expected ${INSTANCES}`);
+        assert(sourced.instanceCount === INSTANCES, `the sourced shape holds ${sourced.instanceCount} records, expected ${INSTANCES}`);
         await check('built', true);
+        const snapshotsBuilt = host.snapshots;
+        const checksBuilt = sourced.counters.qualityChecks;
 
         // Moves and hides: a refit on the same shape.
         for (let slot = 0; slot < INSTANCES; slot += 4) {
             const moved = { ...instances.get(slot)!, objectToWorld: randomAffine(random, { extent: 20, mirror: slot % 8 === 0 }) };
             instances.set(slot, moved);
             top.setTransform(slot, moved.objectToWorld);
+            host.write(slot, moved);
         }
         for (let slot = 1; slot < INSTANCES; slot += 9) {
             const hidden = { ...instances.get(slot)!, visible: false };
             instances.set(slot, hidden);
             top.setInstance(slot, hidden);
+            host.write(slot, hidden);
         }
+        hostChanges.instancesChanged = true;
         frame();
         const shapesBefore = top.counters.shapesBuilt;
+        const sourcedShapesBefore = sourced.counters.shapesBuilt;
         await check('moved', true);
         assert(top.counters.shapesBuilt === shapesBefore, 'a move built a new shape');
+        assert(sourced.counters.shapesBuilt === sourcedShapesBefore, 'a move built a new sourced shape');
+        // A move takes no snapshot: only a timed quality check may.
+        const checks = sourced.counters.qualityChecks - checksBuilt;
+        assert(host.snapshots === snapshotsBuilt + checks, `moves took ${host.snapshots - snapshotsBuilt} snapshots, with ${checks} quality checks`);
 
         // Removals: empty records at once (refit only), then a new shape.
         for (let slot = 2; slot < INSTANCES; slot += 7) {
             instances.delete(slot);
             top.setInstance(slot, null);
+            host.write(slot, null);
         }
+        hostChanges.instanceSetChanged = true;
         frame();
         await check('removed, old shape', false);
-        await top.whenIdle();
+        await bothIdle();
         frame();
         assert(top.instanceCount === instances.size, `the new shape holds ${top.instanceCount} records, expected ${instances.size}`);
+        assert(sourced.instanceCount === instances.size, `the new sourced shape holds ${sourced.instanceCount} records, expected ${instances.size}`);
         await check('removed, new shape', true);
 
         const topLevelBytes = (await readBuffer(device, top.buffer)).byteLength;
+        const sourcedCounters = { ...sourced.counters, snapshots: host.snapshots };
         top.dispose();
+        sourced.dispose();
+        host.transforms.destroy();
+        host.inverses.destroy();
         kernel.destroy();
         nodes.destroy();
         triangles.destroy();
         if (failures.length > 0) throw new Error(failures.slice(0, 8).join(' | '));
-        return { ...results, shapesBuilt: top.counters.shapesBuilt, refits: top.counters.refits, refitGaveUp: top.counters.refitGaveUp, topLevelBytes };
+        return { ...results, shapesBuilt: top.counters.shapesBuilt, refits: top.counters.refits, refitGaveUp: top.counters.refitGaveUp, topLevelBytes, sourced: sourcedCounters };
     },
     { requiredFeatures: ['subgroups'] },
 );

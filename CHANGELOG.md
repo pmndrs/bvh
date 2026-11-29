@@ -3,6 +3,17 @@
 The release workflow uses the section for the version it publishes as that GitHub Release's notes. A version with no
 section here gets GitHub's generated notes instead. The longer story, by date, is in [HISTORY.md](HISTORY.md).
 
+## Unreleased
+
+- **The caller's own instance table** ([#10](https://github.com/pmndrs/bvh/issues/10)): `instanceSource` on
+  `SceneTrees` and `GpuTopLevel` lets the GPU top level's gather read an app's own GPU instance table (an engine's
+  scene copy) through two WGSL functions the app gives, with its bindings in groups 1 and up, instead of the table
+  `addInstance` and `setTransform` fill. A moved instance is then written once, by the app, with no packing or
+  inversion on the CPU; `update(encoder, { instancesChanged, instanceSetChanged })` says what changed, and the CPU
+  sees the instances only through the source's `snapshot()`, when a top-level shape is built or checked. Without
+  `subgroups` the CPU top level rebuilds from a snapshot at each update that reports a change. The default is
+  unchanged: the gather reads the table the class keeps, through the same two functions.
+
 ## 0.1.1
 
 Fixes from pmndrs/gi's and the path tracer's move onto 0.1.0.

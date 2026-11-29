@@ -240,6 +240,8 @@ export {
     type GpuTopLevelCounters,
     type GpuTopLevelFrame,
     type GpuTopLevelInstance,
+    type GpuTopLevelInstanceSnapshot,
+    type GpuTopLevelInstanceSource,
     type GpuTopLevelOptions,
     type PlacedMeshTree,
 } from './top-level-gpu.ts';
