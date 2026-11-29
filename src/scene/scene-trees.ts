@@ -1432,13 +1432,14 @@ export class SceneTrees {
      * placed keeps only its newest geometry waiting: an older one's builds
      * are cancelled or ignored.
      *
-     * A deforming mesh stays deforming (`options.deforming` may give a new
-     * deform box; leaving it out uses the new geometry's box, and asking for
-     * `false` throws), and a mesh that doesn't deform can't start to (remove
-     * it and add it again for that). The refit takes the new tree's shape
+     * `options.deforming` left out keeps the mesh's kind (a deforming mesh's
+     * deform box becomes the new geometry's box); given, it says whether the
+     * new geometry deforms, as in `addMesh`, so a mesh can start or stop
+     * deforming. The old geometry's refit stops at once: its tree keeps the
+     * pose it was last refit to, and its top-level box, until the new tree
+     * replaces it. A deforming new geometry's refit takes the new tree's shape
      * when it is placed: poses given from now on are the new geometry's
-     * ({@link setPose}, {@link setPoseCpu}), and the old tree keeps the pose
-     * it was last refit to until then. With `positionsBuffer`, `vertexBase`
+     * ({@link setPose}, {@link setPoseCpu}) and wait for it. With `positionsBuffer`, `vertexBase`
      * is required, as in `addMesh`: rays read the old tree's vertices at the
      * old base until the new tree is placed, so give the new vertices
      * elsewhere, or keep the old ones until `onTree` says it is in.
@@ -1465,25 +1466,25 @@ export class SceneTrees {
         checkTriangleFlags(geometry.triangleFlags, triangleCount, where);
         const materialCodes = triangleMaterialCodes(geometry.triangleMaterials, triangleCount, where);
         if (triangleCount === 0) throw new RangeError(`${where}: the mesh has no triangles`);
+        // Left out, the mesh keeps its kind; given, the new geometry deforms or not (gi's updateMesh can switch it).
         const asked = options.deforming;
-        if (asked !== undefined && (asked !== false) !== state.deforming) {
-            throw new RangeError(`${where}: mesh ${mesh} was added ${state.deforming ? 'as deforming' : 'not deforming'}, and new geometry keeps that; remove the mesh and add it again to change it`);
-        }
-        const vertices = this.appVerticesOf(geometry, options, state.deforming);
-        const flags = state.deforming && this.deforming && (geometry.triangleFlags || geometry.triangleMaterials) ? packedTriangleFlags(geometry, triangleCount, where) : null;
+        const deforming = asked === undefined ? state.deforming : asked !== false;
+        const vertices = this.appVerticesOf(geometry, options, deforming);
+        const flags = deforming && this.deforming && (geometry.triangleFlags || geometry.triangleMaterials) ? packedTriangleFlags(geometry, triangleCount, where) : null;
 
         // Checked: from here on nothing throws. The old version's builds are cancelled, or dropped by their generation when they come.
         state.abort?.abort();
         this.retirePositions(state);
-        const next = this.newMeshSlot(mesh, -1, geometry, triangleCount, state.deforming, materialCodes);
+        const next = this.newMeshSlot(mesh, -1, geometry, triangleCount, deforming, materialCodes);
         next.generation = state.generation + 1;
         next.users = state.users;
         next.vertices = vertices;
         this.meshes.set(mesh, next);
-        if (state.deforming && this.deforming) {
-            // A refit of the new geometry: the old tree keeps its last pose until the new tree takes the refit (treePlaced).
-            this.deforming.meshRemoved(mesh);
-            this.deforming.meshAdded(mesh, triangleCount, typeof asked === 'object' ? asked.bounds : next.bounds, flags);
+        if (this.deforming) {
+            // The old geometry's refit goes now: its tree keeps the pose it was last refit to (and its top-level box) until
+            // the new tree replaces it. The new geometry's refit, if it deforms, has no tree until then (treePlaced).
+            if (state.deforming) this.deforming.meshRemoved(mesh);
+            if (deforming) this.deforming.meshAdded(mesh, triangleCount, typeof asked === 'object' ? asked.bounds : next.bounds, flags);
         }
         this.pendingCpuPoses.delete(mesh);
         if (!this.newMeshes.includes(mesh)) this.newMeshes.push(mesh);
@@ -2540,6 +2541,11 @@ export class SceneTrees {
         return this.meshes.has(slot) ? 'the mesh was given new geometry (replaceMesh)' : 'the mesh was removed';
     }
 
+    /** The mesh has a tree of its current geometry placed: a reshaped mesh's old tree doesn't count (replaceMesh). */
+    private hasCurrentTree(state: MeshSlot): boolean {
+        return this.placed.get(state.slot)?.generation === state.generation;
+    }
+
     private currentState(slot: number, generation: number): MeshSlot | undefined {
         const state = this.meshes.get(slot);
         return state && state.generation === generation ? state : undefined;
@@ -2557,7 +2563,7 @@ export class SceneTrees {
         for (const state of this.meshes.values()) {
             if (state.mergedInto !== null || (state.group < 0 && state.users === 0)) continue;
             // A reshaped mesh's old tree doesn't count: it waits for its current geometry's first tree.
-            if (this.placed.get(state.slot)?.generation === state.generation) continue;
+            if (this.hasCurrentTree(state)) continue;
             // An arrived tree counts (it is placed at the next update), except a tinybvh tree that waits: the same rule as takeArrived's.
             const waitsForGpu = this.tinybvhTreeWaits(state, state.gpu === 'building', adoptionPending, loadBatchBuilding);
             const gpuWaits = loadBatchBuilding && this.deformingSlot(state.slot);
@@ -2578,7 +2584,7 @@ export class SceneTrees {
      * build hasn't arrived takes tinybvh's tree rather than wait behind it.
      */
     private tinybvhTreeWaits(state: MeshSlot, gpuTreeFirst: boolean, waitForAdoption: boolean, loadBatchBuilding: boolean): boolean {
-        if (this.outputsWaitingForUpdate.size > 0 && state.gpu === 'building' && !this.placed.has(state.slot)) return false;
+        if (this.outputsWaitingForUpdate.size > 0 && state.gpu === 'building' && !this.hasCurrentTree(state)) return false;
         return (gpuTreeFirst && this.holdsRefinement(state.slot)) || (waitForAdoption && (state.gpu === 'building' || loadBatchBuilding));
     }
 
@@ -2665,7 +2671,7 @@ export class SceneTrees {
         for (const tree of taken) {
             if (tree.source !== 'tinybvh' || tree.app) continue;
             const state = this.meshes.get(tree.slot)!;
-            if (!this.placed.has(tree.slot) && state.gpu === 'building' && state.fallbackReason === null) state.fallbackReason = "tinybvh's tree arrived before the GPU's";
+            if (!this.hasCurrentTree(state) && state.gpu === 'building' && state.fallbackReason === null) state.fallbackReason = "tinybvh's tree arrived before the GPU's";
         }
         this.arrived = waiting;
         return taken;
@@ -2938,7 +2944,7 @@ export class SceneTrees {
         let triangles = 0;
         let meshes = 0;
         for (const state of this.meshes.values()) {
-            if (state.gpu === 'building' && !this.placed.has(state.slot) && !arriving.has(state.slot)) {
+            if (state.gpu === 'building' && !this.hasCurrentTree(state) && !arriving.has(state.slot)) {
                 triangles += state.triangleCount + this.leadingOf(state.slot, state.triangleCount);
                 meshes++;
             }

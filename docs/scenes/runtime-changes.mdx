@@ -60,9 +60,11 @@ trees.replaceMesh(cabinet, openCabinet);
   with `reshaped: true`, and `replaced` names the old geometry's tree. `onTrianglesWritten` names its records.
 - **Late trees of the old geometry are dropped.** Its tinybvh build is cancelled, and its GPU tree is dropped when it
   comes (`onBuild`: `'cancelled'`). A mesh reshaped again before its new tree is placed keeps only its newest geometry.
-- **A deforming mesh stays deforming.** `options.deforming` may give a new deform box; without it, the new geometry's
-  box is used. The refit takes the new tree's shape once it is placed. Poses given from `replaceMesh` on are for the new
-  geometry, and the old tree keeps its last pose until then.
+- **Deforming meshes.** Leaving `options.deforming` out keeps the mesh's kind (a deforming mesh's deform box becomes the
+  new geometry's box). Giving it says whether the new geometry deforms, as in `addMesh`, so a mesh can start or stop
+  deforming. The old geometry's refit stops at once: its tree keeps the pose it was last refit to, and its top-level
+  box, until the new tree replaces it. Poses given from `replaceMesh` on are for the new geometry and wait for its
+  tree, whose refit takes its shape when it is placed. A drift rebuild of the old geometry still running is dropped.
 - **Indexed scenes** keep the old geometry's positions until the new tree is placed. With `positionsBuffer`, give
   `vertexBase` as in `addMesh`, and keep the old vertices where they are until `onTree` reports the new tree.
 - **Merged static instances.** A mesh merged away into a static group refuses new geometry: its instances are baked into

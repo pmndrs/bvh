@@ -15,7 +15,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { createFakeGpu, type FakeBuffer, type FakeGpu } from '../../tests/support/fake-gpu.ts';
-import { FakeHploc, settle } from '../../tests/support/fake-hploc.ts';
+import { FakeHploc, settle, standInOutputs } from '../../tests/support/fake-hploc.ts';
 import { SCENE_KERNELS } from '../../tests/support/scene-stand-ins.ts';
 import { gatherStandIn } from '../../tests/support/top-level-gather.ts';
 import { INSTANCE_RECORD_WORDS, INSTANCE_WORD, TOP_HEADER_WORD, TOP_LEVEL_HEADER_WORDS } from '../gpu-layout.ts';
@@ -27,7 +27,7 @@ import type { TraceRay } from '../trace/rays.ts';
 import type { TraceSceneData } from '../trace/scene-assembly.ts';
 import type { GpuTopLevel } from '../trace/top-level-gpu.ts';
 import type { TopLevelBvh } from '../trace/top-level.ts';
-import { GpuFirstTrees } from './gpu-first-trees.ts';
+import { GpuFirstTrees, GpuTreeOutputs, type FirstTreeBuilder, type GpuTreeBatchResult, type GpuTreeRequest } from './gpu-first-trees.ts';
 import { SceneTrees, type SceneBuildEvent, type SceneTreeEvent, type SceneTreesOptions, type SceneTrianglesWrittenEvent } from './scene-trees.ts';
 
 const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
@@ -121,6 +121,14 @@ function shapes(scene: SceneTrees): string[] {
 const SHOWS_OLD = ['70@5.00', '-', '71@5.00', '-'];
 const SHOWS_NEW = ['70@4.50', '70@4.50', '71@4.50', '71@4.50'];
 const SHOWS_NEWER = ['70@4.75', '70@4.75', '71@4.75', '71@4.75'];
+
+/** Smaller than any one-mesh batch: every mesh is a GPU batch of its own. */
+const SMALL_CAP = 4 * 1024;
+
+/** Rejects instead of hanging when `promise` takes longer than a test should. */
+function withinTime<T>(promise: Promise<T>, what: string, ms = 5000): Promise<T> {
+    return Promise.race([promise, new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`${what} did not resolve (deadlock?)`)), ms))]);
+}
 
 describe('SceneTrees.replaceMesh', () => {
     for (const triangleLeaves of ['records', 'indexed'] as const) {
@@ -272,42 +280,250 @@ describe('SceneTrees.replaceMesh', () => {
         scene.dispose();
     });
 
-    it("a deforming mesh: the refit and CPU poses take the new geometry once its tree is placed; the old tree keeps its last pose until then", async () => {
-        const { hploc, scene, frame, load, gpu, passes } = await setUp();
+    it('a deforming mesh: the old tree keeps its last pose until the new tree is placed; then the refit and the poses waiting take the new geometry', async () => {
+        const { hploc, scene, frame, load, gpu, passes, trees } = await setUp();
         const { mesh } = await load(OLD(), { deforming: true });
         const refits = () => (scene as unknown as { deforming: { meshes: Map<number, { triangleCount: number; placement: object | null }> } }).deforming.meshes.get(mesh)!;
+        const pose = (vertexCount: number) => ({ positionBuffer: gpu.device.createBuffer({ size: vertexCount * 12, usage: 0x80 | 0x4 }), vertexCount });
         expect(refits()).toMatchObject({ triangleCount: 32 });
-        expect(() => scene.replaceMesh(mesh, NEW(), { deforming: false })).toThrow(/deforming/);
-        const rock = scene.addMesh(OLD());
-        expect(() => scene.replaceMesh(rock, NEW(), { deforming: true })).toThrow(/not deforming/);
+        // The old geometry's last pose: refit on the GPU.
+        scene.setPose(mesh, pose(25));
+        passes.length = 0;
+        frame();
+        expect(passes).toContain('meshRefitTriangles');
 
-        // The GPU batch waits, so tinybvh's tree (with the layout a CPU pose needs) is the new geometry's first.
+        // The GPU batch waits, so tinybvh's tree (with the layout a refit needs) is the new geometry's first.
         hploc.manual = true;
         scene.replaceMesh(mesh, NEW(), { deforming: { bounds: [-5, -5, -5, 5, 5, 5] } });
         // Poses from now on are the new geometry's: 16 vertices, not 25.
         expect(() => scene.setPoseCpu(mesh, OLD().positions)).toThrow(/16 vertices/);
-        const posed = NEW().positions.map((value, at) => (at % 3 === 2 ? value + 1 : value));
-        scene.setPoseCpu(mesh, posed);
-        const gpuPose = { positionBuffer: gpu.device.createBuffer({ size: 16 * 12, usage: 0x80 | 0x4 }), vertexCount: 16 };
-        frame();
-        // The refit is the new geometry's, with no tree yet: the old tree is left as it was, and the pose waits.
-        expect(refits()).toMatchObject({ triangleCount: 18, placement: null });
-        expect(scene.deformingCounts.cpuPoses).toBe(0);
-        expect(shapes(scene)).toEqual(SHOWS_OLD);
-
-        // Placed: the new tree, with the waiting CPU pose written in the same update (z = 1.5: t = 3.5).
-        await settle();
-        frame();
-        expect(scene.meshStatus(mesh).builtBy).toBe('tinybvh');
-        expect(scene.deformingCounts.cpuPoses).toBe(1);
-        expect(refits().placement).not.toBeNull();
-        expect(shapes(scene)).toEqual(['70@3.50', '70@3.50', '71@3.50', '71@3.50']);
-        // A GPU pose refits the new tree.
-        scene.setPose(mesh, gpuPose);
+        scene.setPose(mesh, pose(16));
         passes.length = 0;
         frame();
+        // No refit: the old tree keeps the pose it was last refit to, and the new geometry's pose waits for its tree.
+        expect(passes).not.toContain('meshRefitTriangles');
+        expect(refits()).toMatchObject({ triangleCount: 18, placement: null });
+        expect(scene.deformingCounts.refitting).toBe(0);
+        expect(shapes(scene)).toEqual(SHOWS_OLD);
+        passes.length = 0;
+        frame();
+        expect(passes).not.toContain('meshRefitTriangles');
+
+        // Placed (tinybvh's, ahead of the GPU's, and onTree says why): the waiting pose refits it in the same update.
+        await settle();
+        passes.length = 0;
+        frame();
+        expect(trees.at(-1)).toMatchObject({ mesh, builtBy: 'tinybvh', reshaped: true, triangleCount: 18, fallbackReason: "tinybvh's tree arrived before the GPU's" });
         expect(passes).toContain('meshRefitTriangles');
+        expect(refits().placement).not.toBeNull();
+        expect(scene.deformingCounts.refitting).toBe(1);
+
+        // A CPU pose of the new geometry, written into the new tree (z = 1.5: t = 3.5).
+        scene.setPoseCpu(mesh, NEW().positions.map((value, at) => (at % 3 === 2 ? value + 1 : value)));
+        frame();
+        expect(scene.deformingCounts.cpuPoses).toBe(1);
+        expect(shapes(scene)).toEqual(['70@3.50', '70@3.50', '71@3.50', '71@3.50']);
         await hploc.finishNext();
+        scene.dispose();
+    });
+
+    it('switches a mesh to deforming and back: the new geometry gets a refit or loses it; rays stay on the old tree until the new one is placed', async () => {
+        const { hploc, scene, frame, load, gpu, passes } = await setUp();
+        const { mesh } = await load(OLD());
+        const deformingTrees = (scene as unknown as { deforming: { has(slot: number): boolean; meshes: Map<number, { placement: object | null }> } }).deforming;
+        const pose = { positionBuffer: gpu.device.createBuffer({ size: 16 * 12, usage: 0x80 | 0x4 }), vertexCount: 16 };
+        expect(() => scene.setPose(mesh, pose)).toThrow(/not added as deforming/);
+
+        hploc.manual = true;
+        scene.replaceMesh(mesh, NEW(), { deforming: true });
+        expect(scene.meshStatus(mesh).deforming).toBe(true);
+        expect(deformingTrees.has(mesh)).toBe(true);
+        scene.setPose(mesh, pose);
+        passes.length = 0;
+        frame();
+        // The old, static tree is not refit, and stays.
+        expect(passes).not.toContain('meshRefitTriangles');
+        expect(shapes(scene)).toEqual(SHOWS_OLD);
+        await settle();
+        passes.length = 0;
+        frame();
+        expect(scene.meshStatus(mesh).builtBy).toBe('tinybvh');
+        expect(shapes(scene)).toEqual(SHOWS_NEW);
+        // The new tree took the refit, and the pose waiting since the switch.
+        expect(deformingTrees.meshes.get(mesh)!.placement).not.toBeNull();
+        expect(passes).toContain('meshRefitTriangles');
+        // Its GPU batch was the deforming kind (layouts read back).
+        expect(hploc.waitingBatches).toBe(1);
+        await hploc.finishNext();
+        frame();
+
+        // And back: no refit any more, at once; poses are refused; the old tree stays until the new one is placed.
+        scene.replaceMesh(mesh, NEWER(), { deforming: false });
+        expect(scene.meshStatus(mesh).deforming).toBe(false);
+        expect(deformingTrees.has(mesh)).toBe(false);
+        expect(() => scene.setPose(mesh, { ...pose, vertexCount: 9 })).toThrow(/not added as deforming/);
+        passes.length = 0;
+        frame();
+        expect(passes).not.toContain('meshRefitTriangles');
+        expect(shapes(scene)).toEqual(SHOWS_NEW);
+        await settle();
+        frame();
+        expect(shapes(scene)).toEqual(SHOWS_NEWER);
+        await hploc.finishNext();
+        scene.dispose();
+    });
+
+    it("drops a deforming mesh's drift rebuild still running when it is reshaped, and the new geometry's refit can rebuild", async () => {
+        const gpu: FakeGpu = createFakeGpu({}, { features: ['subgroups'], kernels: { ...SCENE_KERNELS } });
+        // First builds are refused (tinybvh's trees come); rebuilds from a pose wait for the test.
+        const held: { requests: GpuTreeRequest[]; resolve: (result: GpuTreeBatchResult) => void }[] = [];
+        const builder: FirstTreeBuilder = {
+            prepare: () => Promise.resolve(),
+            build: (requests) => {
+                if (!requests.some((request) => 'positionBuffer' in request.geometry)) {
+                    return { notBuilt: requests.map(({ slot, generation }) => ({ slot, generation, reason: 'refused (test)' })), batches: [], buildingBytes: 0 };
+                }
+                return { notBuilt: [], batches: [new Promise<GpuTreeBatchResult>((resolve) => held.push({ requests: [...requests], resolve }))], buildingBytes: 0 };
+            },
+        };
+        const placedTrees: SceneTreeEvent[] = [];
+        const builds: SceneBuildEvent[] = [];
+        const scene = await SceneTrees.create(gpu.device, { firstTreeBuilder: builder, topLevel: 'cpu', workers: { worker: 'never' }, nodeFormat: 'f32', onTree: (event) => placedTrees.push(event), onBuild: (event) => builds.push(event) });
+        const frame = () => {
+            const encoder = gpu.createEncoder();
+            scene.update(encoder);
+            gpu.submit(encoder);
+        };
+        const pose = (vertexCount: number) => ({ positionBuffer: gpu.device.createBuffer({ size: vertexCount * 12, usage: 0x80 | 0x4 }), vertexCount });
+        const mesh = scene.addMesh(OLD(), { deforming: true });
+        scene.addInstance({ mesh, objectToWorld: IDENTITY, instanceIndex: 70 });
+        scene.addInstance({ mesh, objectToWorld: RIGHT, instanceIndex: 71 });
+        frame();
+        await scene.whenRefined();
+        frame();
+        scene.setPose(mesh, pose(25));
+        expect(scene.rebuild(mesh)).toBe(true);
+        frame();
+        expect(held).toHaveLength(1);
+        expect(scene.deformingCounts.driftRebuilds).toBe(1);
+
+        // Reshaped while the rebuild runs.
+        scene.replaceMesh(mesh, NEW());
+        frame();
+        await scene.whenBuilt();
+        frame();
+        expect(placedTrees.at(-1)).toMatchObject({ mesh, builtBy: 'tinybvh', reshaped: true, triangleCount: 18 });
+        expect(shapes(scene)).toEqual(SHOWS_NEW);
+
+        // The old geometry's rebuild comes back: dropped, its outputs freed, the new tree kept.
+        const { requests, resolve } = held.shift()!;
+        const tree = await buildMeshBvhAsync(OLD(), { maxLeafPrimitives: 1 });
+        const members = requests.map(() => ({ triangleLeading: 0 }));
+        const { nodes, triangles, parents, meshes } = standInOutputs(gpu.device, [tree], members, 'records', false, 'held rebuild');
+        const outputs = new GpuTreeOutputs({ nodes, triangles, parents, meshes, triangleLeaves: 'records', destroy: () => [nodes, triangles, parents].forEach((buffer) => buffer.destroy()) }, 1);
+        resolve({ built: [{ slot: requests[0].slot, generation: requests[0].generation, outputs, tree: meshes[0], layout: tree }], refused: [], buildMs: 1, failure: null });
+        await settle();
+        const placedBefore = placedTrees.length;
+        frame();
+        frame();
+        expect(placedTrees.length).toBe(placedBefore);
+        expect(scene.meshStatus(mesh).placement!.triangleCount).toBe(18);
+        expect(shapes(scene)).toEqual(SHOWS_NEW);
+        expect(scene.memory.gpuBuildOutputs).toBe(0);
+        expect(builds.find((event) => event.rebuild && event.phase === 'finished')).toMatchObject({ outcome: 'cancelled', reason: expect.stringMatching(/replaceMesh/) });
+
+        // The new geometry's refit is not stuck behind the dropped rebuild: it rebuilds from its own pose.
+        scene.setPose(mesh, pose(16));
+        expect(scene.rebuild(mesh)).toBe(true);
+        frame();
+        expect(held).toHaveLength(1);
+        expect(scene.deformingCounts.driftRebuilds).toBe(2);
+        scene.dispose();
+    });
+
+    it("adopt: the new geometry's GPU tree replaces the old one (adopting its batch when the old tree is all the buffers hold)", async () => {
+        const { hploc, scene, frame, load } = await setUp({ gpuTreeOutputs: 'adopt', nodeFormat: 'f32' });
+        const { mesh } = await load(OLD());
+        hploc.manual = true;
+        scene.setHoldRefinements(true);
+        scene.replaceMesh(mesh, NEW());
+        frame();
+        expect(shapes(scene)).toEqual(SHOWS_OLD);
+        await hploc.finishNext();
+        await scene.whenBuilt();
+        frame();
+        frame();
+        expect(scene.meshStatus(mesh)).toMatchObject({ builtBy: 'gpu', placement: { triangleCount: 18 } });
+        expect(shapes(scene)).toEqual(SHOWS_NEW);
+        scene.setHoldRefinements(false);
+        frame();
+        frame();
+        expect(scene.meshStatus(mesh).builtBy).toBe('tinybvh');
+        expect(shapes(scene)).toEqual(SHOWS_NEW);
+        expect(scene.memory.trianglesInUse).toBe(18 * 48);
+        scene.dispose();
+    });
+
+    for (const mode of ['copy', 'adopt'] as const) {
+        it(`${mode}, capped batches: reshaped meshes behind a batch that can't be stored between updates take tinybvh's trees, so whenBuilt needs no update`, async () => {
+            const { hploc, scene, frame } = await setUp({ gpuMaxBatchBytes: SMALL_CAP, holdRefinements: true, gpuTreeOutputs: mode, ...(mode === 'adopt' ? { nodeFormat: 'f32' as const } : {}) });
+            // Four small meshes, each with an instance 10 apart, every one on its GPU tree.
+            const meshes = [0, 1, 2, 3].map((index) => {
+                const mesh = scene.addMesh(quad(2, 1));
+                scene.addInstance({ mesh, objectToWorld: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10 * index, 0, 0, 1], instanceIndex: 80 + index });
+                return mesh;
+            });
+            frame();
+            await withinTime(scene.whenBuilt(), 'whenBuilt (load)');
+            frame();
+            expect(meshes.map((mesh) => scene.meshStatus(mesh).builtBy)).toEqual(['gpu', 'gpu', 'gpu', 'gpu']);
+            // Reshaped into meshes too big for the room left (z = 0.5), each a batch of its own.
+            meshes.forEach((mesh, index) => scene.replaceMesh(mesh, quad(40 + 4 * index, 1, 0.5)));
+            frame();
+            // As if that update had recorded storage writes its frame has still to run: growing between updates isn't safe.
+            (scene as unknown as { encoderWritesStorage: boolean }).encoderWritesStorage = true;
+            await withinTime(scene.whenBuilt(), 'whenBuilt');
+            expect((scene as unknown as { outputsWaitingForUpdate: Set<unknown> }).outputsWaitingForUpdate.size).toBe(1);
+            expect(scene.counts.waitingForFirstTree).toBe(0);
+            // One update places what whenBuilt counted: mesh 0 on its stalled GPU tree, the meshes behind on tinybvh's.
+            frame();
+            expect(meshes.map((mesh) => scene.meshStatus(mesh).builtBy)).toEqual(['gpu', 'tinybvh', 'tinybvh', 'tinybvh']);
+            expect(meshes.map((mesh) => scene.meshStatus(mesh).placement!.triangleCount)).toEqual([0, 1, 2, 3].map((index) => 2 * (40 + 4 * index) ** 2));
+            const tracer = createCpuTracer(readScene(scene));
+            expect(meshes.map((_, index) => tracer.closest(down(10 * index + 0.3, 0.2))?.t.toFixed(2))).toEqual(['4.50', '4.50', '4.50', '4.50']);
+            for (let update = 0; update < 20 && hploc.waitingBatches + scene.counts.tinybvhBuilding > 0; update++) {
+                frame();
+                await settle(2);
+            }
+            expect(hploc.violations).toEqual([]);
+            scene.dispose();
+        });
+    }
+
+    it('capped batches: room is set aside for reshaped meshes whose GPU builds are still to come', async () => {
+        const { hploc, scene, frame } = await setUp({ gpuMaxBatchBytes: SMALL_CAP, holdRefinements: true });
+        const meshes = [0, 1, 2, 3, 4].map((index) => {
+            const mesh = scene.addMesh(quad(2, 1));
+            scene.addInstance({ mesh, objectToWorld: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10 * index, 0, 0, 1], instanceIndex: 80 + index });
+            return mesh;
+        });
+        frame();
+        await withinTime(scene.whenBuilt(), 'whenBuilt (load)');
+        frame();
+        hploc.manual = true;
+        const geometries = meshes.map((_, index) => quad(40 + 4 * index, 1, 0.5));
+        meshes.forEach((mesh, index) => scene.replaceMesh(mesh, geometries[index]));
+        frame();
+        await hploc.finishNext();
+        // Batch 0 stored between updates (it grew the buffers): room for meshes 1-4's new trees was set aside with it.
+        const pendingTriangles = geometries.slice(1).reduce((sum, geometry) => sum + geometry.positions.length / 9, 0);
+        expect(scene.memory.reserved).toBeGreaterThanOrEqual(pendingTriangles * 48);
+        while (hploc.waitingBatches > 0) await hploc.finishNext();
+        await settle();
+        frame();
+        expect(scene.memory.reserved).toBe(0);
+        expect(meshes.map((mesh) => scene.meshStatus(mesh).placement!.triangleCount)).toEqual(geometries.map((_, index) => 2 * (40 + 4 * index) ** 2));
+        expect(hploc.violations).toEqual([]);
         scene.dispose();
     });
 
