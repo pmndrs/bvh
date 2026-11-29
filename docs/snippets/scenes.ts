@@ -123,7 +123,7 @@ export async function instanceSource(
     // Your instance table, as your own shaders read it, bound in group 1 (group 0 is the gather's).
     const source: GpuTopLevelInstanceSource = {
         wgsl: /* wgsl */ `
-            struct MyInstance { objectToWorld: array<vec4f, 3>, worldToObject: array<vec4f, 3>, ids: vec4u }
+            struct MyInstance { objectToWorld: array<vec4f, 3>, worldToObject: array<vec4u, 3>, ids: vec4u } // worldToObject: the f32 rows' bits
             @group(1) @binding(0) var<storage, read> myInstances: array<MyInstance>;
 
             fn bvhGatherSourceInstance(slot: u32) -> BvhGatherInstance {

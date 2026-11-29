@@ -7,7 +7,8 @@
  *
  * - the gathered records, read back, must equal `buildTopLevel`'s bit for bit
  *   for every traced instance (world-to-object rows, offsets, index, flags
- *   bits 0-15), with bits 16-31 holding material + 1;
+ *   bits 0-15), with bits 16-31 holding material + 1; one instance's
+ *   world-to-object row holds a subnormal, which must keep its bits;
  * - the GPU walk (`TraceBatchKernel`) over the GPU top level, and the CPU walk
  *   over the read-back buffers, must give the hits of the CPU walk over the
  *   scene assembled on the CPU, for a full ray mask and a partial one.
@@ -35,6 +36,11 @@ import { assert, runGpuTest } from '../../client.ts';
 import { compareWithReference, readBuffer, readScene, traceOnGpu } from '../../scene-check.ts';
 
 const INSTANCES = 400;
+/**
+ * A shear of 1e-40 (column-major): its inverse holds -1e-40, an f32 subnormal, in a world-to-object row. The
+ * gather copies those rows as integers, so the record must keep the subnormal's bits (a float register may flush it).
+ */
+const SUBNORMAL_INVERSE = [1, 0, 0, 0, 1e-40, 1, 0, 0, 0, 0, 1, 0, 2, -3, 4, 1];
 const RAYS = 20000;
 
 await runGpuTest(
@@ -71,7 +77,7 @@ await runGpuTest(
             const instance: GpuTopLevelInstance = {
                 meshSlot: slot % meshes.length,
                 instanceIndex: 1000 + slot,
-                objectToWorld: randomAffine(random, { extent: 20, mirror: slot % 5 === 0 }),
+                objectToWorld: slot === 0 ? SUBNORMAL_INVERSE : randomAffine(random, { extent: 20, mirror: slot % 5 === 0 }),
                 visible: slot % 11 !== 3,
                 contributesToGi: slot % 13 !== 4,
                 mask: slot % 3 === 0 ? 0x01 : slot % 3 === 1 ? 0x0e : undefined,

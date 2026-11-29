@@ -18,7 +18,7 @@ import { createFakeGpu, type FakeBuffer, type FakeGpu } from '../../tests/suppor
 import { HOST_INSTANCE_SOURCE_STAND_IN, HostInstanceTable } from '../../tests/support/host-instance-table.ts';
 import { SCENE_KERNELS } from '../../tests/support/scene-stand-ins.ts';
 import { gatherSourceStandIn, gatherStandIn } from '../../tests/support/top-level-gather.ts';
-import { TOP_HEADER_WORD } from '../gpu-layout.ts';
+import { INSTANCE_RECORD_WORDS, INSTANCE_WORD, TOP_HEADER_WORD, TOP_LEVEL_HEADER_WORDS } from '../gpu-layout.ts';
 import { createCpuTracer } from '../trace/cpu-traversal.ts';
 import { buildMeshBvhAsync } from '../trace/mesh-bvh-build.ts';
 import { createRandom, randomAffine, randomRays, randomTriangleSoup, tessellatedQuad } from '../trace/oracle-fixtures.ts';
@@ -294,9 +294,169 @@ describe('SceneTrees with an instance source', () => {
         await sourced.whenBuilt();
         frameSourced();
         for (const mesh of meshes) expect(sourced.meshStatus(mesh).builtBy).toBe('tinybvh');
-        // removeMesh doesn't refuse: a host instance still naming it gets an empty record.
-        sourced.removeMesh(meshes[1]);
         own.dispose();
         sourced.dispose();
+    });
+
+    it("removeMesh doesn't refuse a mesh the host still names: its instance gets an empty record and box at once", async () => {
+        pinClock();
+        const { own, sourced, host, frameSourced, meshes } = await pair('auto');
+        host.write(0, { meshSlot: meshes[0], instanceIndex: 40, objectToWorld: IDENTITY });
+        host.write(1, { meshSlot: meshes[1], instanceIndex: 41, objectToWorld: IDENTITY });
+        frameSourced({ instanceSetChanged: true });
+        await sourced.whenBuilt();
+        frameSourced();
+        const top = (sourced as unknown as { gpuTopLevel: GpuTopLevel }).gpuTopLevel;
+        const recordOf = (instanceIndex: number) => {
+            const words = new Uint32Array((sourced.buffers.topLevel as unknown as FakeBuffer).bytes.buffer);
+            const boxes = new Uint32Array(((top as unknown as { primitiveBoxes: FakeBuffer }).primitiveBoxes).bytes.buffer);
+            for (let record = 0; record < top.instanceCount; record++) {
+                const base = TOP_LEVEL_HEADER_WORDS + record * INSTANCE_RECORD_WORDS;
+                if (words[base + INSTANCE_WORD.instanceIndex] === instanceIndex) return { record: Array.from(words.subarray(base, base + INSTANCE_RECORD_WORDS)), box: Array.from(boxes.subarray(record * 8, record * 8 + 8)) };
+            }
+            throw new Error(`no record for ${instanceIndex}`);
+        };
+        const traced = recordOf(41);
+        expect(traced.record[INSTANCE_WORD.flags] & 3).toBe(3);
+        expect(traced.box.some((word) => word !== 0)).toBe(true);
+        expect(() => sourced.removeMesh(meshes[1])).not.toThrow();
+        // The mesh table's entry goes at the next update: a refit with no change reported, and no new shape.
+        const shapes = top.counters.shapesBuilt;
+        frameSourced();
+        expect(top.counters.shapesBuilt).toBe(shapes);
+        const empty = recordOf(41);
+        expect(empty.record).toEqual([...new Array(INSTANCE_WORD.instanceIndex).fill(0), 41, 0]);
+        // The gather's empty box (the stand-in writes zeros where the GPU writes an inverted box: neither is ever entered).
+        expect(empty.box).toEqual(new Array(8).fill(0));
+        expect(recordOf(40).record[INSTANCE_WORD.flags] & 3).toBe(3);
+        own.dispose();
+        sourced.dispose();
+    });
+
+    it('lets the caller choose mesh handles (its own mesh slots), and reuse one after removeMesh', async () => {
+        const gpu: FakeGpu = createFakeGpu({}, { features: ['subgroups'], kernels: { ...SCENE_KERNELS } });
+        const host = new HostInstanceTable(gpu.device, 8);
+        const scene = await SceneTrees.create(gpu.device, { gpuFirstTrees: false, workers: { worker: 'never' }, topLevel: 'cpu', nodeFormat: 'f32', instanceSource: host.source() });
+        const frame = (options?: SceneTreesUpdateOptions) => {
+            const encoder = gpu.createEncoder();
+            scene.update(encoder, options);
+            gpu.submit(encoder);
+        };
+        expect(scene.addMesh(GEOMETRIES[0], { handle: 7 })).toBe(7);
+        expect(scene.addMesh(GEOMETRIES[2], { handle: 3 })).toBe(3);
+        expect(() => scene.addMesh(GEOMETRIES[1], { handle: 7 })).toThrow(/handle 7 is in use/);
+        for (const bad of [-1, 1.5, 2 ** 40]) expect(() => scene.addMesh(GEOMETRIES[1], { handle: bad })).toThrow(/handle must be an integer/);
+        // Without a handle: the lowest free one (those skipped below a chosen handle are free).
+        const auto = scene.addMesh(GEOMETRIES[1]);
+        expect(auto).toBe(0);
+        scene.removeMesh(auto);
+        const trees = await TREES;
+        const geometryOf = new Map([[7, 0], [3, 2]]);
+        host.write(0, { meshSlot: 7, instanceIndex: 10, objectToWorld: IDENTITY });
+        host.write(1, { meshSlot: 3, instanceIndex: 11, objectToWorld: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 3, 0, 0, 1] });
+        const expectHits = () => {
+            const instances = [0, 1].map((slot) => {
+                const snapshot = host.snapshot();
+                const index = snapshot.slots.indexOf(slot);
+                return { meshIndex: geometryOf.get(snapshot.meshSlots[index])!, instanceIndex: snapshot.instanceIndices[index], objectToWorld: snapshot.objectToWorld.subarray(index * 16, index * 16 + 16) };
+            });
+            const reference = createCpuTracer(assembleTraceScene(trees, instances, {}, { nodeFormat: 'f32' }));
+            const actual = createCpuTracer(readScene(scene));
+            let hits = 0;
+            for (const ray of randomRays(createRandom(4), 4000, [-3, -3, -3, 5, 3, 3], 1)) {
+                const a = actual.closest(ray);
+                const b = reference.closest(ray);
+                expect(a ? `${a.instanceIndex}/${a.triangleIndex}` : '-').toBe(b ? `${b.instanceIndex}/${b.triangleIndex}` : '-');
+                if (a) hits++;
+            }
+            expect(hits).toBeGreaterThan(20);
+        };
+        frame({ instanceSetChanged: true });
+        await scene.whenBuilt();
+        frame();
+        expectHits();
+
+        // Handle 7 freed and chosen again for other geometry: the host's instance shows the new mesh once its tree is in.
+        scene.removeMesh(7);
+        expect(scene.addMesh(GEOMETRIES[1], { handle: 7 })).toBe(7);
+        geometryOf.set(7, 1);
+        frame({ instancesChanged: true });
+        await scene.whenBuilt();
+        frame();
+        expect(scene.meshStatus(7).placement!.triangleCount).toBe(trees[1].triangleCount);
+        expectHits();
+        scene.dispose();
+    });
+
+    it("shapes built before the meshes' trees are placed take each mesh's box from addMesh, on either instance path", async () => {
+        pinClock();
+        const { own, sourced, host, frameOwn, frameSourced } = await pair('auto', false);
+        const random = createRandom(41);
+        const instances = new Map<number, GpuTopLevelInstance>();
+        for (let slot = 0; slot < 12; slot++) {
+            const instance = instanceAt(random, slot);
+            instances.set(slot, instance);
+            own.addInstance({ ...instance, mesh: instance.meshSlot });
+            host.write(slot, instance);
+        }
+        // The shapes are asked for in the update that starts the trees' builds, so they are built before any tree is placed.
+        frameOwn();
+        frameSourced({ instanceSetChanged: true });
+        await Promise.all([own.whenBuilt(), sourced.whenBuilt()]);
+        frameOwn();
+        frameSourced();
+        for (const scene of [own, sourced]) {
+            expect((scene as unknown as { gpuTopLevel: GpuTopLevel }).gpuTopLevel.counters.shapesBuilt).toBe(1);
+            // The fake GPU runs no refit: the walk is right only if the shape was built with the meshes' boxes.
+            await expectTracesLike(scene, instances);
+        }
+        // A removed mesh's box goes, so a later mesh on its handle doesn't lend it to shapes.
+        own.removeInstance(2);
+        own.removeInstance(5);
+        own.removeInstance(8);
+        own.removeInstance(11);
+        own.removeMesh(2);
+        const bounds = (own as unknown as { gpuTopLevel: { meshBounds: Float32Array } }).gpuTopLevel.meshBounds;
+        expect(Array.from(bounds.subarray(2 * 6, 3 * 6))).toEqual([0, 0, 0, 0, 0, 0]);
+        own.dispose();
+        sourced.dispose();
+    });
+});
+
+describe('SceneTrees per-pass timestamps', () => {
+    it('times the top-level refit pass and the deforming refit pass alone, and says when each was recorded', async () => {
+        const gpu: FakeGpu = createFakeGpu({}, { features: ['subgroups'], kernels: { ...SCENE_KERNELS, bvhTopLevelGather: gatherStandIn } });
+        const scene = await SceneTrees.create(gpu.device, { gpuFirstTrees: false, workers: { worker: 'never' }, mergeStaticInstances: false });
+        const cloth = scene.addMesh(GEOMETRIES[0], { deforming: true });
+        const instance = scene.addInstance({ mesh: cloth, objectToWorld: IDENTITY });
+        const querySet = {} as GPUQuerySet;
+        const topLevelTimestampWrites = { querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 };
+        const meshRefitTimestampWrites = { querySet, beginningOfPassWriteIndex: 2, endOfPassWriteIndex: 3 };
+        const frame = () => {
+            const encoder = gpu.createEncoder();
+            const passes: GPUComputePassDescriptor[] = [];
+            const begin = encoder.beginComputePass.bind(encoder);
+            encoder.beginComputePass = (descriptor?: GPUComputePassDescriptor) => {
+                passes.push(descriptor ?? {});
+                return begin(descriptor);
+            };
+            const result = scene.update(encoder, { topLevelTimestampWrites, meshRefitTimestampWrites });
+            gpu.submit(encoder);
+            return { result, timed: passes.filter((pass) => pass.timestampWrites).map((pass) => [pass.label, pass.timestampWrites]) };
+        };
+        frame();
+        await scene.whenBuilt();
+        frame();
+        // Settled: nothing recorded, nothing timed.
+        expect(frame()).toEqual({ result: { topLevelPass: false, meshRefitPass: false }, timed: [] });
+        scene.setTransform(instance, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2, 0, 0, 1]);
+        scene.setPose(cloth, { positionBuffer: gpu.device.createBuffer({ size: 25 * 12, usage: 0x80 | 0x4 }), vertexCount: 25 });
+        const posed = frame();
+        expect(posed.result).toEqual({ topLevelPass: true, meshRefitPass: true });
+        expect(posed.timed).toEqual([
+            [expect.stringMatching(/mesh refit$/), meshRefitTimestampWrites],
+            [expect.stringMatching(/top level refit$/), topLevelTimestampWrites],
+        ]);
+        scene.dispose();
     });
 });

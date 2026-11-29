@@ -150,7 +150,7 @@ import type { MeshRefitVertices } from '../gpu-mesh-refit.ts';
 import { DeformingTrees, type DeformingTreeCounts } from './deforming-trees.ts';
 import { MERGED_INSTANCE_INDEX, mergeStaticGeometry, writeMergedIndexedIdentity, writeMergedTriangleIdentity, type StaticMergeGroup, type StaticMergePlan } from '../trace/static-merge.ts';
 import { buildTopLevel, IDENTITY_TRANSFORM, throwMergedTransformChange, type Mat4, type TraceInstance } from '../trace/top-level.ts';
-import { checkInstanceSnapshot, GpuTopLevel, type GpuTopLevelInstance, type GpuTopLevelInstanceSource } from '../trace/top-level-gpu.ts';
+import { checkInstanceSnapshot, GpuTopLevel, TOP_LEVEL_MESH_ENTRY_WORDS, type GpuTopLevelInstance, type GpuTopLevelInstanceSource } from '../trace/top-level-gpu.ts';
 import type { TraceSceneBuffers } from '../trace/trace-gpu.ts';
 import { countTriangles } from '../trace/triangle-packing.ts';
 import { createBvhWorkerPool, type BvhWorkerPool, type BvhWorkerPoolOptions } from '../worker/pool.ts';
@@ -193,6 +193,8 @@ export const DEFAULT_GPU_MAX_BATCH_BYTES = 256 * 1024 * 1024;
 export const SCENE_WORKER_IDLE_TIMEOUT_MS = 30_000;
 
 const INITIAL_NODES = 1024;
+/** A mesh handle's box in the top level's shape builds once its mesh is gone: as before any was set. */
+const EMPTY_MESH_BOUNDS: readonly number[] = [0, 0, 0, 0, 0, 0];
 const INITIAL_TRIANGLES = 2048;
 const USAGE = { COPY_SRC: 0x4, COPY_DST: 0x8, STORAGE: 0x80 } as const;
 
@@ -317,12 +319,16 @@ export interface SceneTreesOptions {
      * - The CPU sees the instances only through `snapshot()`: when a
      *   top-level shape is built (a set change) or its quality checked (at
      *   most every `QUALITY_CHECK_INTERVAL_MS` while instances move), never
-     *   per frame for moves.
+     *   per frame for moves. It may be called between frames (a build asked
+     *   for while another runs goes when that one ends); one that throws is
+     *   reported through `warn`, thrown from the next update, and asked for
+     *   again with the next reported change.
      * - The CPU top level (no subgroups, or `topLevel: 'cpu'`) has no gather:
      *   it calls `snapshot()` and rebuilds the top level on this thread at
      *   every update that reports a change (or places a tree), as it rebuilds
      *   for `setTransform` without a source. The WGSL is not used there.
-     * - Mesh handles are the mesh slots the WGSL returns. The scene doesn't
+     * - Mesh handles are the mesh slots the WGSL returns; choose them with
+     *   `addMesh(geometry, { handle })` to use your own. The scene doesn't
      *   know which meshes the app's instances use, so it counts every mesh
      *   as used (`whenBuilt` waits for each one's first tree, and every placed
      *   tree's depth counts in the trace-stack check), `removeMesh` doesn't
@@ -616,6 +622,24 @@ export interface SceneTreesUpdateOptions {
      * Without a source, true throws: `addInstance` and `removeInstance` say it.
      */
     readonly instanceSetChanged?: boolean;
+    /**
+     * Timestamps around the GPU top level's gather-and-refit pass alone
+     * (the host's own "top-level refit" timer), written only when the update
+     * records that pass ({@link SceneTreesUpdateResult.topLevelPass}): not on
+     * an update where nothing moved, nor with the CPU top level. Can be given
+     * with `timestampWrites` (other query indices). The caller resolves them.
+     */
+    readonly topLevelTimestampWrites?: GPUComputePassTimestampWrites;
+    /** Timestamps around the deforming meshes' refit pass alone, written only when the update records it ({@link SceneTreesUpdateResult.meshRefitPass}). */
+    readonly meshRefitTimestampWrites?: GPUComputePassTimestampWrites;
+}
+
+/** What one {@link SceneTrees.update} recorded, for timestamps given per pass. */
+export interface SceneTreesUpdateResult {
+    /** The GPU top level's gather-and-refit pass (and `topLevelTimestampWrites` with it). */
+    readonly topLevelPass: boolean;
+    /** The deforming meshes' refit pass (and `meshRefitTimestampWrites` with it). */
+    readonly meshRefitPass: boolean;
 }
 
 /** GPU bytes the scene's trees hold. */
@@ -669,6 +693,18 @@ export interface SceneMeshOptions {
      * instances never merge.
      */
     readonly deforming?: boolean | { readonly bounds: ArrayLike<number> };
+    /**
+     * The mesh's handle, chosen by the caller instead of the lowest free one:
+     * for an app whose own GPU instance table names its own mesh slots
+     * (`instanceSource`), so the table and the snapshot need no mapping. A
+     * non-negative integer whose mesh-table entry fits a storage binding, and
+     * not in use (a removed mesh's handle is free again). Refused with a
+     * RangeError otherwise. Without it, `addMesh` takes the lowest free
+     * handle, which may be one a later call wants to choose: choose every
+     * handle, or none (merged static groups take free ones at the first
+     * update too).
+     */
+    readonly handle?: number;
 }
 
 export interface SceneInstanceDescriptor {
@@ -912,6 +948,19 @@ class SlotPool {
             return this.free.pop()!;
         }
         return this.next++;
+    }
+    /** Whether `slot` is free (never taken, or given back). */
+    isFree(slot: number): boolean {
+        return slot >= this.next || this.free.includes(slot);
+    }
+    /** Takes `slot` itself, which must be free ({@link isFree}); the slots skipped below it become free. */
+    takeThis(slot: number): void {
+        if (slot >= this.next) {
+            for (let skipped = this.next; skipped < slot; skipped++) this.free.push(skipped);
+            this.next = slot + 1;
+            return;
+        }
+        this.free.splice(this.free.indexOf(slot), 1);
     }
     give(slot: number): void {
         this.free.push(slot);
@@ -1287,18 +1336,28 @@ export class SceneTrees {
         if (triangleCount === 0) throw new RangeError('SceneTrees.addMesh: the mesh has no triangles');
         const deforming = options.deforming !== undefined && options.deforming !== false;
         const vertices = this.appVerticesOf(geometry, options, deforming);
-        const slot = this.meshSlots.take();
+        if (options.handle !== undefined) this.checkChosenHandle(options.handle);
+        // A drift rebuild reads the pose from the GPU: it gets the flags and materials from a buffer of its own.
+        const flags = deforming && this.deforming && (geometry.triangleFlags || geometry.triangleMaterials) ? packedTriangleFlags(geometry, triangleCount, 'SceneTrees.addMesh') : null;
+        let slot: number;
+        if (options.handle === undefined) slot = this.meshSlots.take();
+        else this.meshSlots.takeThis((slot = options.handle));
         const state = this.newMeshSlot(slot, -1, geometry, triangleCount, deforming, materialCodes);
         state.vertices = vertices;
         this.meshes.set(slot, state);
-        if (state.deforming && this.deforming) {
-            const box = typeof options.deforming === 'object' ? options.deforming.bounds : state.bounds;
-            // A drift rebuild reads the pose from the GPU: it gets the flags and materials from a buffer of its own.
-            const flags = geometry.triangleFlags || geometry.triangleMaterials ? packedTriangleFlags(geometry, triangleCount, 'SceneTrees.addMesh') : null;
-            this.deforming.meshAdded(slot, triangleCount, box, flags);
-        }
+        const box = typeof options.deforming === 'object' ? options.deforming.bounds : state.bounds;
+        if (state.deforming && this.deforming) this.deforming.meshAdded(slot, triangleCount, box, flags);
+        // Shapes built before the mesh's tree is placed take its box from here (a deforming mesh's: the box every pose stays in).
+        this.gpuTopLevel?.setMeshBounds(slot, state.deforming && this.deforming ? box : state.bounds);
         this.newMeshes.push(slot);
         return slot;
+    }
+
+    /** `SceneMeshOptions.handle`: a free handle whose mesh-table entry fits a storage binding. */
+    private checkChosenHandle(handle: number): void {
+        const limit = Math.floor(Math.min(this.device.limits.maxStorageBufferBindingSize, this.device.limits.maxBufferSize) / (TOP_LEVEL_MESH_ENTRY_WORDS * 4));
+        if (!Number.isInteger(handle) || handle < 0 || handle >= limit) throw new RangeError(`SceneTrees.addMesh: handle must be an integer from 0 to ${limit - 1} (the mesh table's binding), got ${handle}`);
+        if (!this.meshSlots.isFree(handle)) throw new RangeError(`SceneTrees.addMesh: handle ${handle} is in use${this.meshes.get(handle)?.group !== undefined && this.meshes.get(handle)!.group >= 0 ? ' (by a merged static group)' : ''}`);
     }
 
     /** With `positionsBuffer`: where the mesh's vertices are in it (checked against the buffer's size); else null, and `vertexBase` is refused. */
@@ -1466,6 +1525,8 @@ export class SceneTrees {
         this.meshes.delete(mesh);
         this.newMeshes = this.newMeshes.filter((slot) => slot !== mesh);
         this.retiredGenerations.set(mesh, state.generation);
+        // A later mesh on this handle must not lend its shapes this one's box.
+        this.gpuTopLevel?.setMeshBounds(mesh, EMPTY_MESH_BOUNDS);
         this.meshSlots.give(mesh);
         this.cpuTopLevelStale = true;
         this.reconcileReserve();
@@ -1928,9 +1989,10 @@ export class SceneTrees {
      * {@link SceneTreesUpdateOptions}). Its two passes are recorded however
      * the update ends, a throw included, so the pair is always complete; an
      * update that throws before recording anything else leaves only them in
-     * the encoder.
+     * the encoder. `topLevelTimestampWrites` and `meshRefitTimestampWrites`
+     * time those passes alone; the result says which were recorded.
      */
-    update(encoder: GPUCommandEncoder, options: SceneTreesUpdateOptions = {}): void {
+    update(encoder: GPUCommandEncoder, options: SceneTreesUpdateOptions = {}): SceneTreesUpdateResult {
         this.checkLive();
         if (!this.prepared) throw new Error('@pmndrs/bvh: SceneTrees is not prepared; make it with SceneTrees.create');
         if (!this.instanceSource && (options.instancesChanged || options.instanceSetChanged)) {
@@ -1943,7 +2005,7 @@ export class SceneTrees {
         const bracket = options.timestampWrites;
         if (bracket?.beginningOfPassWriteIndex !== undefined) this.timestampPass(encoder, { querySet: bracket.querySet, beginningOfPassWriteIndex: bracket.beginningOfPassWriteIndex });
         try {
-            this.updateNow(encoder);
+            return this.updateNow(encoder, options);
         } finally {
             if (bracket?.endOfPassWriteIndex !== undefined) this.timestampPass(encoder, { querySet: bracket.querySet, endOfPassWriteIndex: bracket.endOfPassWriteIndex });
         }
@@ -1962,7 +2024,7 @@ export class SceneTrees {
         pass.end();
     }
 
-    private updateNow(encoder: GPUCommandEncoder): void {
+    private updateNow(encoder: GPUCommandEncoder, options: SceneTreesUpdateOptions): SceneTreesUpdateResult {
         this.updates++;
         // The frame the last update recorded into was submitted: its writes into the storages are on the queue.
         this.encoderWritesStorage = false;
@@ -2013,19 +2075,22 @@ export class SceneTrees {
         this.writeCpuPoses(encoder);
         let failure: unknown = null;
         // Poses and trees placed above, refit before anything traces; then a drift rebuild if one is due.
-        if (this.deforming?.encode(encoder, { nodes: this.nodes.buffer, triangles: this.triangles.buffer, positions: this.positions?.buffer ?? null }, this.updates)) this.encoderWritesStorage = true;
+        const meshRefitPass = this.deforming?.encode(encoder, { nodes: this.nodes.buffer, triangles: this.triangles.buffer, positions: this.positions?.buffer ?? null }, this.updates, options.meshRefitTimestampWrites) ?? false;
+        if (meshRefitPass) this.encoderWritesStorage = true;
         this.startDriftRebuild();
         // Every write into the triangle records is in the encoder now: the app's pass goes after them.
         this.reportTrianglesWritten(encoder);
         this.syncInstances();
+        let topLevelPass = false;
         try {
-            this.updateTopLevel(encoder);
+            topLevelPass = this.updateTopLevel(encoder, options.topLevelTimestampWrites);
         } catch (error) {
             failure ??= error;
         }
         this.noteTimeline();
         this.samplePeak();
         if (failure !== null) throw failure;
+        return { topLevelPass, meshRefitPass };
     }
 
     /**
@@ -2133,6 +2198,7 @@ export class SceneTrees {
         plan.groups.forEach((group, groupIndex) => {
             const meshSlot = this.meshSlots.take();
             this.meshes.set(meshSlot, this.newMeshSlot(meshSlot, groupIndex, group.geometry, group.sourceInstances.length));
+            this.gpuTopLevel?.setMeshBounds(meshSlot, this.meshes.get(meshSlot)!.bounds);
             this.newMeshes.push(meshSlot);
             const instanceSlot = this.instanceSlots.take();
             this.groups.push({ group, meshSlot, instanceSlot });
@@ -3450,14 +3516,19 @@ export class SceneTrees {
         return (this.deepestMesh = deepest);
     }
 
-    private updateTopLevel(encoder: GPUCommandEncoder): void {
+    /** Returns whether it recorded the GPU top level's refit pass. */
+    private updateTopLevel(encoder: GPUCommandEncoder, timestampWrites?: GPUComputePassTimestampWrites): boolean {
         if (this.gpuTopLevel) {
             const changes = this.sourceChanges;
             this.sourceChanges = { moved: false, setChanged: false };
-            this.gpuTopLevel.update(encoder, { deepestMesh: this.deepestPlacedMesh(), instancesChanged: changes.moved, instanceSetChanged: changes.setChanged });
-            return;
+            return this.gpuTopLevel.update(encoder, {
+                deepestMesh: this.deepestPlacedMesh(),
+                instancesChanged: changes.moved,
+                instanceSetChanged: changes.setChanged,
+                ...(timestampWrites ? { timestampWrites } : {}),
+            });
         }
-        if (!this.cpuTopLevelStale) return;
+        if (!this.cpuTopLevelStale) return false;
         this.cpuTopLevelStale = false;
         const traced: TraceInstance[] = [];
         let deepestMesh = 0;
@@ -3482,8 +3553,16 @@ export class SceneTrees {
         };
         if (this.instanceSource) {
             // No gather without subgroups: the app's instances as its snapshot has them, rebuilt here as setTransform's are.
-            const snapshot = this.instanceSource.snapshot();
-            const count = checkInstanceSnapshot(snapshot, 'SceneTrees (CPU top level)');
+            let snapshot: ReturnType<GpuTopLevelInstanceSource['snapshot']>;
+            let count: number;
+            try {
+                snapshot = this.instanceSource.snapshot();
+                count = checkInstanceSnapshot(snapshot, 'SceneTrees (CPU top level)');
+            } catch (error) {
+                // Stale still: the next update tries again, and the top level in use stays as it was.
+                this.cpuTopLevelStale = true;
+                throw error;
+            }
             for (let index = 0; index < count; index++) {
                 const tree = this.placed.get(snapshot.meshSlots[index]);
                 if (!tree) continue;
@@ -3526,6 +3605,7 @@ export class SceneTrees {
         }
         this.device.queue.writeBuffer(this.cpuTopLevel, 0, topLevel.buffer);
         this.cpuTopLevelInstanceCount = topLevel.instanceCount;
+        return false;
     }
 
     /** Instances in the current top level (traced, or with the GPU top level also hidden ones in its shape). */

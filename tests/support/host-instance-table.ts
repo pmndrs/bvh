@@ -9,7 +9,7 @@
  * - `transforms`: four vec4 per slot, the object-to-world rows (`xyz` the
  *   linear part's row, `w` the translation) and `(meshSlot, instanceIndex,
  *   flags, live)`;
- * - `inverses`: three vec4 per slot, the world-to-object rows.
+ * - `inverses`: three vec4 per slot, the world-to-object rows (read as their bits).
  *
  * Each `write` is the host's own one write of a moved instance: its entry
  * (packed as `packTopLevelInstance` packs it, so the bits are the top
@@ -31,7 +31,7 @@ const SHADER_STAGE_COMPUTE = 0x4;
 /** The source's WGSL: the host's two bindings in group 1, and the two functions the gather calls. */
 export const HOST_INSTANCE_SOURCE_WGSL = /* wgsl */ `
 @group(1) @binding(0) var<storage, read> hostTransforms: array<vec4u>;
-@group(1) @binding(1) var<storage, read> hostInverses: array<vec4f>;
+@group(1) @binding(1) var<storage, read> hostInverses: array<vec4u>;
 
 fn bvhGatherSourceInstance(slot: u32) -> BvhGatherInstance {
     if (slot * 4u + 3u >= arrayLength(&hostTransforms)) {

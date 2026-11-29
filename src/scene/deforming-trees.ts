@@ -267,13 +267,16 @@ export class DeformingTrees {
         for (const mesh of this.meshes.values()) mesh.refit.pollStats();
     }
 
-    /** Records every due refit into one compute pass in `encoder`, then the stats copies whose turn it is. Returns whether it recorded a refit (it writes the node buffer). */
-    encode(encoder: GPUCommandEncoder, buffers: { readonly nodes: GPUBuffer; readonly triangles: GPUBuffer; readonly positions?: GPUBuffer | null }, frame: number): boolean {
+    /**
+     * Records every due refit into one compute pass in `encoder` (timed with `timestampWrites` when given), then the stats
+     * copies whose turn it is. Returns whether it recorded a refit (it writes the node buffer).
+     */
+    encode(encoder: GPUCommandEncoder, buffers: { readonly nodes: GPUBuffer; readonly triangles: GPUBuffer; readonly positions?: GPUBuffer | null }, frame: number, timestampWrites?: GPUComputePassTimestampWrites): boolean {
         if (!this.kernels.ready) return false;
         const due: DeformingMesh[] = [];
         for (const mesh of this.meshes.values()) if (mesh.refitDue && mesh.placement && mesh.vertices) due.push(mesh);
         if (due.length === 0) return false;
-        const pass = encoder.beginComputePass({ label: this.label });
+        const pass = encoder.beginComputePass({ label: this.label, ...(timestampWrites ? { timestampWrites } : {}) });
         for (const mesh of due) {
             mesh.refit.encode(pass, buffers, mesh.vertices!);
             mesh.refitDue = false;

@@ -208,6 +208,14 @@ describe('the GPU top level', () => {
         // One kernel either way: only the instance reads differ.
         const kernel = (wgsl: string) => wgsl.slice(wgsl.indexOf('@compute'));
         expect(kernel(sourced)).toBe(kernel(own));
+        // The record's world-to-object rows go from the table to the record as integers, as before the source existed:
+        // never through a float register (a bitcast to f32 and back may flush subnormals).
+        expect(own).not.toMatch(/bitcast<vec4u>\(transform|bitcast<vec4f>\(bvhGatherInstances\[entryBase \+ [345]u\]\)/);
+        expect(own).toContain('worldToObject0: vec4u');
+        for (let row = 0; row < 3; row++) {
+            expect(own).toContain(`bvhGatherInstances[entryBase + ${row + 3}u],`);
+            expect(own).toContain(`bvhGatherTopLevel[recordBase${row === 0 ? '' : ` + ${row}u`}] = transform.worldToObject${row};`);
+        }
     });
 
     it('refuses a device without subgroups and a scene too deep for the trace stack', async () => {
@@ -372,6 +380,65 @@ describe('the GPU top level with an instance source', () => {
         expect(() => sourced.top.setTransform(0, translation(1))).toThrow(/instanceSource/);
         own.top.dispose();
         sourced.top.dispose();
+    });
+
+    it('a snapshot that throws: reported once, thrown from the next update, waiters resolve, and the build is asked for again with the next change', async () => {
+        const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhTopLevelGather: gatherSourceStandIn(HOST_INSTANCE_SOURCE_STAND_IN) } });
+        const host = new HostInstanceTable(gpu.device, 8);
+        const source = host.source();
+        let broken = false;
+        const snapshot = vi.spyOn(source, 'snapshot').mockImplementation(() => {
+            if (broken) throw new Error('the host is mid-upload');
+            return host.snapshot();
+        });
+        const warnings: string[] = [];
+        const top = new GpuTopLevel(gpu.device, { buildIn: 'main', instanceSource: source, qualityCheckIntervalMs: Infinity, warn: (message) => warnings.push(message) });
+        await top.prepare();
+        top.setMeshTree(0, { nodeOffset: 0, triangleOffset: 0, bounds: BOUNDS });
+        const frame = (changes: { instancesChanged?: boolean; instanceSetChanged?: boolean } = {}) => {
+            const encoder = gpu.createEncoder();
+            try {
+                top.update(encoder, { deepestMesh: 1, ...changes });
+            } finally {
+                gpu.submit(encoder);
+            }
+        };
+        const idle = () => Promise.race([top.whenIdle().then(() => 'idle'), new Promise((resolve) => setTimeout(() => resolve('hung'), 2000))]);
+        for (let slot = 0; slot < 3; slot++) host.write(slot, { meshSlot: 0, instanceIndex: slot, objectToWorld: translation(slot * 3) });
+        frame({ instanceSetChanged: true });
+        await top.whenIdle();
+        frame();
+        expect(top.instanceCount).toBe(3);
+
+        // A build asked for while one is in flight is sent when that one finishes, between frames: its snapshot throws there.
+        host.write(3, { meshSlot: 0, instanceIndex: 3, objectToWorld: translation(9) });
+        frame({ instanceSetChanged: true });
+        host.write(4, { meshSlot: 0, instanceIndex: 4, objectToWorld: translation(12) });
+        broken = true;
+        frame({ instanceSetChanged: true });
+        expect(await idle()).toBe('idle');
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toMatch(/snapshot failed.*mid-upload/);
+        // The next update throws it (after recording the frame), once.
+        expect(() => frame()).toThrow(/snapshot failed.*mid-upload/);
+        expect(() => frame()).not.toThrow();
+        expect(top.instanceCount).toBe(4);
+        // In an update too: thrown at its end, reported once (the warning stays until a snapshot succeeds), and waiters resolve.
+        expect(() => frame({ instancesChanged: true })).toThrow(/snapshot failed/);
+        expect(warnings).toHaveLength(1);
+        expect(await idle()).toBe('idle');
+
+        // Nothing reported: nothing asked. The next reported change, a move, asks for the build again.
+        broken = false;
+        const calls = snapshot.mock.calls.length;
+        frame();
+        expect(snapshot).toHaveBeenCalledTimes(calls);
+        frame({ instancesChanged: true });
+        expect(snapshot).toHaveBeenCalledTimes(calls + 1);
+        await top.whenIdle();
+        frame();
+        expect(top.instanceCount).toBe(5);
+        top.dispose();
     });
 
     it('checks the snapshot it is given, and the bind groups against the layouts', async () => {

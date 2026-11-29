@@ -12,7 +12,14 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
   inversion on the CPU; `update(encoder, { instancesChanged, instanceSetChanged })` says what changed, and the CPU
   sees the instances only through the source's `snapshot()`, when a top-level shape is built or checked. Without
   `subgroups` the CPU top level rebuilds from a snapshot at each update that reports a change. The default is
-  unchanged: the gather reads the table the class keeps, through the same two functions.
+  unchanged: the gather reads the table the class keeps, through the same two functions, and still copies the
+  world-to-object rows into the records as integers.
+- **Mesh handles of your own**: `addMesh(geometry, { handle })` takes a handle the caller chooses (refused when in
+  use), so an app's instance table can name its own mesh slots.
+- **Mesh boxes before trees**: top-level shapes built before a mesh's tree is placed use the box of the geometry given
+  to `addMesh` (a deforming mesh's deform box), not an empty one at the origin.
+- **Per-pass timestamps**: `update(encoder, { topLevelTimestampWrites, meshRefitTimestampWrites })` times the top
+  level's refit pass and the deforming meshes' refit pass alone; `update` returns which it recorded.
 
 ## 0.1.1
 

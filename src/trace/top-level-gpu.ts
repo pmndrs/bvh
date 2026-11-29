@@ -198,10 +198,21 @@ export interface GpuTopLevelInstanceSnapshot {
  * no instance, or a singular transform). Rays see the instance when it is
  * live, both of `BVH_GATHER_FLAG_TRACED`'s bits are set and its mesh has a
  * tree. Only for those is `bvhGatherSourceTransform` called: the
- * object-to-world rows (`xyz` the linear part's row, `w` the translation)
- * and the world-to-object rows as the walk's record holds them. The table this
- * class keeps inverts on the CPU in doubles; a source that inverts in f32 on
- * the GPU gets records a few ulps off those, which is fine for rays.
+ * object-to-world rows (`vec4f`: `xyz` the linear part's row, `w` the
+ * translation), from which the gather works out the world box, and the
+ * world-to-object rows as the bits of the walk's record (`vec4u`: the f32
+ * rows' bits, `bitcast<vec4u>(row)`), which the gather copies into the record
+ * as given, bit for bit, never through a float register. The table this class
+ * keeps inverts on the CPU in doubles; a source that inverts in f32 on the GPU
+ * gets records a few ulps off those, which is fine for rays.
+ *
+ * `snapshot()` may be called between frames, not only inside `update`: a
+ * shape build asked for while another one runs is sent when that one
+ * finishes, on a later turn. If it throws (or gives arrays that don't
+ * agree), the build is not made: the failure is reported through `warn`
+ * (once until a snapshot succeeds) and thrown from the next `update`,
+ * `whenIdle` resolves, and the build is asked for again at the next update
+ * that reports a change.
  */
 export interface GpuTopLevelInstanceSource {
     /** The caller's bindings (groups 1 and up) and the two functions above. */
@@ -252,6 +263,12 @@ export interface GpuTopLevelFrame {
     readonly instancesChanged?: boolean;
     /** With an `instanceSource`: instances came or went since the last update, so a new shape is built (from a snapshot). */
     readonly instanceSetChanged?: boolean;
+    /**
+     * Timestamps around the gather-and-refit pass alone, written only when
+     * the update records that pass (`update` returns whether it did). The
+     * caller resolves the query set.
+     */
+    readonly timestampWrites?: GPUComputePassTimestampWrites;
 }
 
 /** Counters for tests, stats and benchmarks. */
@@ -306,14 +323,14 @@ fn bvhGatherSourceInstance(slot: u32) -> BvhGatherInstance {
 
 fn bvhGatherSourceTransform(slot: u32) -> BvhGatherTransform {
     let entryBase = slot * BVH_GATHER_ENTRY_VEC4S;
-    // World-to-object, inverted on the CPU in doubles: the same bits the CPU top level writes.
+    // World-to-object, inverted on the CPU in doubles: the same bits the CPU top level writes, kept as integers.
     return BvhGatherTransform(
         bitcast<vec4f>(bvhGatherInstances[entryBase]),
         bitcast<vec4f>(bvhGatherInstances[entryBase + 1u]),
         bitcast<vec4f>(bvhGatherInstances[entryBase + 2u]),
-        bitcast<vec4f>(bvhGatherInstances[entryBase + 3u]),
-        bitcast<vec4f>(bvhGatherInstances[entryBase + 4u]),
-        bitcast<vec4f>(bvhGatherInstances[entryBase + 5u]),
+        bvhGatherInstances[entryBase + 3u],
+        bvhGatherInstances[entryBase + 4u],
+        bvhGatherInstances[entryBase + 5u],
     );
 }
 `;
@@ -349,10 +366,10 @@ struct BvhGatherTransform {
     objectToWorld0: vec4f,
     objectToWorld1: vec4f,
     objectToWorld2: vec4f,
-    // As the walk's record holds them.
-    worldToObject0: vec4f,
-    worldToObject1: vec4f,
-    worldToObject2: vec4f,
+    // The bits of the walk's record (the f32 rows, bitcast<vec4u>): copied into it as they are, never through a float register.
+    worldToObject0: vec4u,
+    worldToObject1: vec4u,
+    worldToObject2: vec4u,
 }
 
 // The tracer's top level: [header][instance records][nodes], as vec4u so no
@@ -412,9 +429,9 @@ fn bvhTopLevelGather(@builtin(global_invocation_id) id: vec3u, @builtin(num_work
     }
 
     let transform = bvhGatherSourceTransform(slot);
-    bvhGatherTopLevel[recordBase] = bitcast<vec4u>(transform.worldToObject0);
-    bvhGatherTopLevel[recordBase + 1u] = bitcast<vec4u>(transform.worldToObject1);
-    bvhGatherTopLevel[recordBase + 2u] = bitcast<vec4u>(transform.worldToObject2);
+    bvhGatherTopLevel[recordBase] = transform.worldToObject0;
+    bvhGatherTopLevel[recordBase + 1u] = transform.worldToObject1;
+    bvhGatherTopLevel[recordBase + 2u] = transform.worldToObject2;
     // The flags as packed on the CPU (mirrored, merged, mask bits 8-15, material bits 16-31), plus the traced bits.
     let flags = (instance.flags & BVH_GATHER_FLAGS_KEPT) | BVH_GATHER_FLAG_TRACED;
     bvhGatherTopLevel[recordBase + 3u] = vec4u(meshLower.w, meshUpper.w, instance.instanceIndex, flags);
@@ -575,6 +592,10 @@ export class GpuTopLevel {
     private lastRequestTime = -Infinity;
     private nextGeneration = 1;
     private buildFailure: Error | null = null;
+    /** A shape build's snapshot failed: the build is asked for again at the next update that reports a change. */
+    private buildAfterFailedSnapshot = false;
+    /** A failed snapshot was reported through `warn`; again only after one succeeds. */
+    private snapshotFailureWarned = false;
     private idleWaiters: (() => void)[] = [];
     private seenStats: BvhRefitStats | null = null;
     private warnedGaveUp = false;
@@ -793,8 +814,10 @@ export class GpuTopLevel {
      * mesh entries, swaps in an arrived shape, starts a build or quality check
      * if one is due, and records the refit pass (gather, then refit) when
      * anything it depends on changed. Call before anything traces in `encoder`.
+     * Returns whether it recorded the refit pass (and with it any
+     * `frame.timestampWrites`); a throw after recording it is still thrown.
      */
-    update(encoder: GPUCommandEncoder, frame: GpuTopLevelFrame): void {
+    update(encoder: GPUCommandEncoder, frame: GpuTopLevelFrame): boolean {
         this.checkLive();
         for (const buffer of this.retired) buffer.destroy();
         this.retired = [];
@@ -802,7 +825,9 @@ export class GpuTopLevel {
         this.refit.pollStats();
         this.collectDiagnostics();
         // An instance source says what changed; the table this class keeps knows it from setInstance and setTransform.
-        const setChanged = this.instanceSetChanged || frame.instanceSetChanged === true;
+        const reported = this.instancesChanged || this.instanceSetChanged || frame.instancesChanged === true || frame.instanceSetChanged === true;
+        // A build whose snapshot failed is asked for again with the next change reported.
+        const setChanged = this.instanceSetChanged || frame.instanceSetChanged === true || (this.buildAfterFailedSnapshot && reported);
         const meshChanged = this.meshDirtyHigh >= 0 || this.meshTableGrown;
         const moved = this.instancesChanged || frame.instancesChanged === true || meshChanged || setChanged;
         this.instanceSetChanged = false;
@@ -849,8 +874,10 @@ export class GpuTopLevel {
         } catch (error) {
             failure ??= error;
         }
-        if (changed && this.current.recordCount > 0) this.encodeRefit(encoder);
+        const recorded = changed && this.current.recordCount > 0;
+        if (recorded) this.encodeRefit(encoder, frame.timestampWrites);
         if (failure) throw failure;
+        return recorded;
     }
 
     dispose(): void {
@@ -953,9 +980,30 @@ export class GpuTopLevel {
         return { slots, visible, objectToWorld, meshBounds, ...(anyMerged ? { merged } : {}) };
     }
 
-    private send(mode: 'build' | 'check'): void {
+    /**
+     * Takes the snapshot and sends the request; false, with nothing sent, when
+     * the snapshot failed (an instance source's can throw, and this can run
+     * between frames, from {@link finish}): reported, and thrown from the next
+     * update, and a build is asked for again with the next reported change.
+     */
+    private send(mode: 'build' | 'check'): boolean {
         const start = performance.now();
-        const input = this.snapshot();
+        this.lastRequestTime = start;
+        if (mode === 'build') this.buildAfterFailedSnapshot = false;
+        let input: TopLevelBuildInput;
+        try {
+            input = this.snapshot();
+        } catch (error) {
+            const failure = new Error(`@pmndrs/bvh: the top level's instance snapshot failed, so no shape was built: ${error instanceof Error ? error.message : String(error)}`);
+            this.buildFailure ??= failure;
+            if (mode === 'build') this.buildAfterFailedSnapshot = true;
+            if (!this.snapshotFailureWarned) {
+                this.snapshotFailureWarned = true;
+                this.warn(`${failure.message} (asked for again at the next update that reports a change)`);
+            }
+            return false;
+        }
+        this.snapshotFailureWarned = false;
         this.counters.lastSnapshotMs = performance.now() - start;
         this.lastRequestTime = performance.now();
         if (mode === 'check') this.counters.qualityChecks++;
@@ -971,6 +1019,7 @@ export class GpuTopLevel {
                 this.finish(mode, generation, null);
             },
         );
+        return true;
     }
 
     private finish(mode: 'build' | 'check', generation: number, result: TopLevelResult | null): void {
@@ -988,8 +1037,7 @@ export class GpuTopLevel {
             // Instances came or went while the worker was busy: build again, so `whenIdle` only resolves
             // once the shape covers the instances as they are now.
             this.buildQueued = false;
-            this.send('build');
-            return;
+            if (this.send('build')) return;
         }
         for (const resolve of this.idleWaiters.splice(0)) resolve();
     }
@@ -1058,10 +1106,10 @@ export class GpuTopLevel {
     // The refit pass
     // -----------------------------------------------------------------------
 
-    private encodeRefit(encoder: GPUCommandEncoder): void {
+    private encodeRefit(encoder: GPUCommandEncoder, timestampWrites?: GPUComputePassTimestampWrites): void {
         const gather = this.gatherPipeline;
         if (!gather || !this.refit.ready) throw new Error('@pmndrs/bvh: call GpuTopLevel.prepare() before update()');
-        const pass = encoder.beginComputePass({ label: `${this.label} top level refit` });
+        const pass = encoder.beginComputePass({ label: `${this.label} top level refit`, ...(timestampWrites ? { timestampWrites } : {}) });
         pass.setPipeline(gather);
         pass.setBindGroup(0, this.gatherBindGroup(gather));
         if (this.instanceSource) {
