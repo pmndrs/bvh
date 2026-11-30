@@ -248,7 +248,7 @@ const trees = await SceneTrees.create(device, {
 | `workers` | a pool of its own | A `BvhWorkerPool` to share, or options for the one it makes (and disposes). The scene's own pool ends workers idle for 30 s (`SCENE_WORKER_IDLE_TIMEOUT_MS`) unless the options set `idleTimeoutMs`. |
 | `transferGeometry` | `false` | Move each mesh's arrays into the worker instead of copying them. |
 | `mergeStaticInstances` | `true` | [Merged static instances](/scenes/merged-static): instances added with `static: true` before the first update merge into world-space trees. Nothing else is touched. |
-| `refine` | `false` | [GPU trees only](#gpu-trees-only): tinybvh builds just the meshes the GPU refuses. `true`: tinybvh builds every mesh too and its tree replaces the GPU's (the swap). `holdRefinements: true` turns it on when it is left out. |
+| `refine` | `false` | [GPU trees only](#gpu-trees-only): tinybvh builds just the meshes the GPU refuses, and the node buffer keeps no room for swaps. `true`: tinybvh builds every mesh too and its tree replaces the GPU's (the swap; the node buffer keeps an eighth more room for the swaps when GPU trees grow it). `holdRefinements: true` turns it on when it is left out. |
 | `holdRefinements` | `false` | tinybvh trees wait until `releaseRefinements()`, for tools that check a scene mid-swap. |
 | `gpuMaxDepth` | `GPU_TREE_MAX_DEPTH` (47) | Deeper trees are refused, keeping every tree within the walk's stack. |
 | `topLevel` | `'auto'` | The GPU top level with subgroups, the CPU one without. `'cpu'`: always the CPU one. |
@@ -362,6 +362,9 @@ console.log((trees.memory.resident / 2 ** 20).toFixed(1), 'MiB resident,', (tree
 - `memory`: bytes of every buffer, in use and allocated, resident and transient, and the `peak` since creation.
 - `meshStatus(mesh)`, `instanceStatus(instance)`, `groupStatus(group)` for one mesh, instance or merged group.
 - `timeline`: when every mesh first had a tree, and when every tinybvh tree was in.
+- `topLevelCounters`: the GPU top level's counters (shapes built, quality checks and the rebuilds they asked for, the
+  last shape build's and snapshot's milliseconds, refit passes, and with `diagnostics` the refits that gave up and were
+  repaired) and the refit tree's `latestRelativeCost`; null on the CPU top level.
 
 `SceneTrees` keeps no CPU copy of its trees. For CPU picking on the same scene, build a
 [CPU scene](/cpu-queries/helpers#a-whole-scene) too.

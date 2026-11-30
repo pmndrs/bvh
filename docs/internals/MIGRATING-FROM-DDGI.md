@@ -178,7 +178,7 @@ The GPU top level's gather reads its own instance table by default, not the scen
 
 These rules differ from ddgi's:
 
-- **When `update` throws.** A storage limit (node or triangle buffer) or a failed tinybvh build is thrown before anything is recorded: the encoder is untouched and the scene unchanged, so the frame can be dropped. A top-level error (trace stack, a limit) comes after the frame was recorded: submit the encoder anyway.
+- **When `update` throws.** As ddgi's did, it throws at the end: a placement past a storage limit (node or triangle buffer; it records nothing of its own and its trees stay queued) or a failed tinybvh build is thrown after the rest of the update has run on the trees that are placed (CPU poses, refits, `onTrianglesWritten`, the top level), and a top-level error (trace stack, a limit) only when nothing before it failed. Submit the encoder anyway.
 - **Merged-away meshes.** With `mergeStaticInstances` (on by default) and static instances, a mesh that only merged instances used has no tree and no geometry after the first update; `addInstance` of it throws. Add the mesh again for new instances.
 - **Quantized nodes by default.** `trees.nodeFormat` is `'quantized'` unless the scene was made with `nodeFormat: 'f32'` (section 5); compile the walk from it.
 - **`gpuMaxDepth` covers tinybvh's trees too.** A deeper tinybvh tree is refused (with `fallbackReason`), and the mesh keeps its GPU tree, if any.

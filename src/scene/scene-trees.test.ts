@@ -607,7 +607,7 @@ describe('SceneTrees', () => {
         deforming.dispose();
     });
 
-    it('throws before recording anything when a storage would pass a device limit, so a frame that is not submitted loses nothing', async () => {
+    it('a storage that would pass a device limit: the placement records nothing and grows nothing, the trees stay queued, and the update throws at its end', async () => {
         // Nodes may grow to 128 KB, triangles can't pass 200 KB: the big mesh needs 240 KB of triangles.
         const gpu = createFakeGpu({ maxStorageBufferBindingSize: 200 * 1024 });
         const scene = await SceneTrees.create(gpu.device, { gpuFirstTrees: false });
@@ -634,9 +634,10 @@ describe('SceneTrees', () => {
         const version = scene.version;
         for (let attempt = 0; attempt < 2; attempt++) {
             const encoder = gpu.createEncoder();
-            // The caller drops the frame: no submit.
             expect(() => scene.update(encoder)).toThrow(/trace triangles buffer needs maxStorageBufferBindingSize/);
+            // The failed placement recorded nothing (here nothing else had work to record either); the frame is submitted anyway.
             expect((encoder as unknown as { commands: unknown[] }).commands).toEqual([]);
+            gpu.submit(encoder);
         }
         expect(scene.version).toBe(version);
         expect(scene.memory.retired).toBe(0);

@@ -161,7 +161,7 @@ import type { MeshRefitVertices } from '../gpu-mesh-refit.ts';
 import { DeformingTrees, type DeformingTreeCounts } from './deforming-trees.ts';
 import { MERGED_INSTANCE_INDEX, mergeStaticGeometry, writeMergedIndexedIdentity, writeMergedTriangleIdentity, type StaticMergeGroup, type StaticMergePlan } from '../trace/static-merge.ts';
 import { buildTopLevel, IDENTITY_TRANSFORM, throwMergedTransformChange, type Mat4, type TraceInstance } from '../trace/top-level.ts';
-import { checkInstanceSnapshot, GpuTopLevel, TOP_LEVEL_MESH_ENTRY_WORDS, type GpuTopLevelInstance, type GpuTopLevelInstanceSource } from '../trace/top-level-gpu.ts';
+import { checkInstanceSnapshot, GpuTopLevel, TOP_LEVEL_MESH_ENTRY_WORDS, type GpuTopLevelCounters, type GpuTopLevelInstance, type GpuTopLevelInstanceSource } from '../trace/top-level-gpu.ts';
 import type { TraceSceneBuffers } from '../trace/trace-gpu.ts';
 import { countTriangles } from '../trace/triangle-packing.ts';
 import { createBvhWorkerPool, type BvhWorkerPool, type BvhWorkerPoolOptions } from '../worker/pool.ts';
@@ -182,7 +182,9 @@ export const GPU_TREE_MAX_DEPTH = TRACE_STACK_SIZE - 1 - TOP_LEVEL_STACK_RESERVE
  * trees replace them soon after and can have more nodes (Sponza: 0.6% more in
  * all, more for single meshes). Without room the first replacement that didn't
  * fit its old range doubled the buffer: Sponza's nodes went from 193 MB to
- * 386 MB (ddgi T2.12). Only GPU trees ask: tinybvh's are final.
+ * 386 MB (ddgi T2.12). Only GPU trees ask, and only when tinybvh's will
+ * replace them (`refine: true`): with `refine: false`, the default, a GPU tree is
+ * final, nothing swaps in, and the room would only be held.
  */
 const GPU_TREE_NODE_HEADROOM = 1 / 8;
 
@@ -612,6 +614,16 @@ export interface SceneTreeCounts {
     readonly gpuBuildMs: number;
     /** The sum of every GPU batch's compute pass from timestamp queries (`timestamps: true` on a device with `timestamp-query`), or null when none was timed. */
     readonly gpuBuildTimestampMs: number | null;
+}
+
+/**
+ * The GPU top level's counters ({@link SceneTrees.topLevelCounters}), as
+ * `GpuTopLevel.counters` holds them, and the refit tree's latest relative SAH
+ * cost (`GpuTopLevel.latestRelativeCost`: from the last quality check, or the
+ * diagnostics readback when on).
+ */
+export interface SceneTopLevelCounters extends Readonly<GpuTopLevelCounters> {
+    readonly latestRelativeCost: number;
 }
 
 /** Options of one {@link SceneTrees.update}. */
@@ -1630,6 +1642,12 @@ export class SceneTrees {
             if (deforming) this.deforming.meshAdded(mesh, triangleCount, typeof asked === 'object' ? asked.bounds : next.bounds, flags);
         }
         this.pendingCpuPoses.delete(mesh);
+        // Top-level shapes built from now on take the union of the box of the tree rays see (the old geometry's, until the
+        // new tree replaces it) and the new geometry's: right while the old tree is traced, and not too small once the
+        // new one lands. The refit's box (the mesh table) stays the placed tree's; placing the new tree sets both to its own.
+        const newBox = deforming && this.deforming ? (typeof asked === 'object' ? asked.bounds : next.bounds) : next.bounds;
+        const traced = this.placed.get(mesh)?.bounds;
+        this.gpuTopLevel?.setMeshBounds(mesh, traced ? Array.from({ length: 6 }, (_, k) => (k < 3 ? Math.min(traced[k], newBox[k]) : Math.max(traced[k], newBox[k]))) : newBox);
         if (!this.newMeshes.includes(mesh)) this.newMeshes.push(mesh);
         this.reconcileReserve();
     }
@@ -2089,24 +2107,28 @@ export class SceneTrees {
      * and a capped batch stored between updates relies on it: see the file
      * comment).
      *
-     * Throws in two ways:
+     * **When it throws, it throws at the end**, after recording the whole
+     * update on the trees that are placed: CPU poses, mesh refits,
+     * `onTrianglesWritten`, the top level (moves gathered, removed meshes'
+     * entries gone). The error is the first of:
      *
-     * - **Before recording anything**: a tree that needs the node or triangle
-     *   buffer past a device limit (both growths are checked before either
-     *   happens; the trees stay queued, so the next update throws again), or a
-     *   tinybvh build that failed (reported once). The encoder is untouched and
-     *   the scene is as it was: the caller may drop the frame.
-     * - **After recording the frame** (`RangeError`s of the top level: one too
-     *   deep for the trace stack, or past a device limit). The frame's tree
-     *   copies, refits and growth copies are in `encoder`, and the buffers they
-     *   replace are destroyed at the next update: **submit the encoder anyway**,
-     *   or the scene's buffers hold empty trees.
+     * 1. starting a new mesh's builds needed the positions buffer past a device
+     *    limit (nothing of it recorded; the mesh starts at a later update);
+     * 2. a tinybvh build failed (reported once);
+     * 3. placing the trees that arrived needed the node or triangle buffer past
+     *    a device limit (both growths are checked before either happens, and a
+     *    failed placement records nothing of its own; the trees stay queued, so
+     *    the next update throws again, and each runs the rest as this one did);
+     * 4. a `RangeError` of the top level (one too deep for the trace stack, or
+     *    past a device limit), when nothing above failed.
+     *
+     * The encoder holds that frame's work (and maybe tree copies and growth
+     * copies, whose old buffers are destroyed at the next update): **submit
+     * it anyway**, as after any update.
      *
      * `options.timestampWrites` times what the update records (see
      * {@link SceneTreesUpdateOptions}). Its two passes are recorded however
-     * the update ends, a throw included, so the pair is always complete; an
-     * update that throws before recording anything else leaves only them in
-     * the encoder. `topLevelTimestampWrites` and `meshRefitTimestampWrites`
+     * the update ends, a throw included, so the pair is always complete. `topLevelTimestampWrites` and `meshRefitTimestampWrites`
      * time those passes alone; the result says which were recorded.
      */
     update(encoder: GPUCommandEncoder, options: SceneTreesUpdateOptions = {}): SceneTreesUpdateResult {
@@ -2167,21 +2189,31 @@ export class SceneTrees {
             this.planMerges();
             this.placeMergedTreesNow();
         }
+        // A failure from here on is thrown at the end, after the rest of the update has run on the trees that are placed:
+        // moves, poses, a removed mesh and the top level must not wait for a tree that can't be placed. The first one wins.
+        let failure: unknown = null;
         if (this.newMeshes.length > 0) {
             this.loadStartedAt ??= performance.now();
-            this.startBuilds(encoder);
+            try {
+                // A positions growth past a device limit throws with nothing changed and the meshes still new.
+                this.startBuilds(encoder);
+            } catch (error) {
+                failure = error;
+            }
         }
-
-        // Errors before anything is recorded: the frame's encoder is untouched, the scene as it was.
         if (this.buildFailure) {
-            const failure = this.buildFailure;
+            failure ??= this.buildFailure;
             this.buildFailure = null;
-            throw failure;
         }
         const arrived = this.takeArrived();
         if (arrived.length > 0) {
-            this.placeTrees(encoder, arrived);
-            this.cpuTopLevelStale = true;
+            try {
+                // All or nothing: a placement that fails records nothing, and its trees stay queued for the next update.
+                this.placeTrees(encoder, arrived);
+                this.cpuTopLevelStale = true;
+            } catch (error) {
+                failure ??= error;
+            }
         }
         // An update that started no build (every tree the app's) has nothing to report later: a whenBuilt waiting since
         // before it resolves here.
@@ -2190,7 +2222,6 @@ export class SceneTrees {
         if ((this.trimAsked || this.trimWhenRefined) && this.quiet()) this.trimNodes(encoder);
         // CPU poses, after the trees placed above (their copies and growths are in the encoder before these).
         this.writeCpuPoses(encoder);
-        let failure: unknown = null;
         // Poses and trees placed above, refit before anything traces; then a drift rebuild if one is due.
         const meshRefitPass = this.deforming?.encode(encoder, { nodes: this.nodes.buffer, triangles: this.triangles.buffer, positions: this.positions?.buffer ?? null }, this.updates, options.meshRefitTimestampWrites) ?? false;
         if (meshRefitPass) this.encoderWritesStorage = true;
@@ -3081,7 +3112,8 @@ export class SceneTrees {
         let nodeOffsets: number[] | null = null;
         let triangleOffsets: number[] | null = null;
         if (nodeCounts) {
-            const headroom = gpuSizes.length > 0 ? GPU_TREE_NODE_HEADROOM : 0;
+            // Room for tinybvh's swaps, which come only with `refine`: GPU-only scenes (refine: false) keep their GPU trees.
+            const headroom = gpuSizes.length > 0 && this.refine ? GPU_TREE_NODE_HEADROOM : 0;
             const extra = sum(nodeCounts);
             const reserve = fitReserve(this.nodes, extra, Math.max(0, target.nodes - this.reserve.nodes.units));
             this.nodes.grow(encoder, extra + reserve, residentNodes, headroom);
@@ -3753,6 +3785,19 @@ export class SceneTrees {
         this.device.queue.writeBuffer(this.cpuTopLevel, 0, topLevel.buffer);
         this.cpuTopLevelInstanceCount = topLevel.instanceCount;
         return false;
+    }
+
+    /**
+     * The GPU top level's counters (shapes built, quality checks and the
+     * rebuilds they asked for, the last shape build's worker time and the last
+     * snapshot's main-thread time, refit passes, and with `diagnostics` the
+     * refits that gave up and were repaired) and the refit tree's latest
+     * relative SAH cost: a copy, read when asked. Null on the CPU top level
+     * (no subgroups, or `topLevel: 'cpu'`).
+     */
+    get topLevelCounters(): SceneTopLevelCounters | null {
+        const top = this.gpuTopLevel;
+        return top ? { ...top.counters, latestRelativeCost: top.latestRelativeCost } : null;
     }
 
     /** Instances in the current top level (traced, or with the GPU top level also hidden ones in its shape). */

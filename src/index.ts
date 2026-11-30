@@ -310,6 +310,7 @@ export {
     type SceneTreesTimeline,
     type SceneTreesUpdateOptions,
     type SceneTreesUpdateResult,
+    type SceneTopLevelCounters,
     type TreeBuilder,
 } from './scene/scene-trees.ts';
 export { DRIFT_HOLD_FRAMES, DRIFT_THRESHOLD, STATS_EVERY_FRAMES, type DeformingTreeCounts } from './scene/deforming-trees.ts';
