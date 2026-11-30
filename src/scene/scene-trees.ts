@@ -11,12 +11,15 @@
  *   {@link SceneTrees.update} brings (the whole scene at load, a few at a time
  *   while it runs) is built with H-PLOC in one batch (gpu-first-trees.ts), so
  *   rays see it a few frames later.
- * - **tinybvh swaps in.** Every mesh is also built by tinybvh in the worker
- *   pool (`@pmndrs/bvh/worker`), biggest first. Each tree replaces the mesh's
- *   GPU tree as it arrives: only that mesh's range and its mesh-table entry
- *   change, so nothing recompiles and the top level keeps its shape. A mesh's
- *   first tree is whichever arrives first. Without subgroups (or with
+ * - **GPU trees stay; tinybvh is the fallback.** By default (`refine: false`)
+ *   tinybvh builds, in the worker pool (`@pmndrs/bvh/worker`), only the meshes
+ *   the GPU gave no usable tree. Without subgroups (or with
  *   `gpuFirstTrees: false`) every mesh waits for tinybvh: the declared fallback.
+ * - **tinybvh swaps in, with `refine: true`.** Every mesh is then also built
+ *   by tinybvh, biggest first. Each tree replaces the mesh's GPU tree as it
+ *   arrives: only that mesh's range and its mesh-table entry change, so
+ *   nothing recompiles and the top level keeps its shape. A mesh's first tree
+ *   is whichever arrives first.
  * - **One node buffer, one triangle buffer, one top level**, the three
  *   storage buffers `traceModuleWgsl` binds ({@link SceneTrees.buffers}).
  *   Node and triangle buffers grow by doubling (growable-storage.ts); a
@@ -180,7 +183,7 @@ export const GPU_TREE_MAX_DEPTH = TRACE_STACK_SIZE - 1 - TOP_LEVEL_STACK_RESERVE
  * all, more for single meshes). Without room the first replacement that didn't
  * fit its old range doubled the buffer: Sponza's nodes went from 193 MB to
  * 386 MB (ddgi T2.12). Only GPU trees ask, and only when tinybvh's will
- * replace them (`refine`, the default): with `refine: false` a GPU tree is
+ * replace them (`refine: true`): with `refine: false`, the default, a GPU tree is
  * final, nothing swaps in, and the room would only be held.
  */
 const GPU_TREE_NODE_HEADROOM = 1 / 8;
@@ -291,19 +294,23 @@ export interface SceneTreesOptions {
      */
     readonly mergeStaticInstances?: boolean;
     /**
-     * Default true: every mesh is also built by tinybvh, and its tree replaces
-     * the GPU's (the swap). False is the GPU-only mode: with a GPU builder,
-     * tinybvh builds only the meshes the GPU can't give a usable tree (too
-     * big, too deep, a batch that failed), and the GPU trees stay. Each mesh's
-     * geometry is kept until its GPU tree is placed (for that fallback). Without
-     * a GPU builder (no subgroups, `gpuFirstTrees: false`) tinybvh builds
-     * every mesh either way: the declared fallback.
+     * Default false, the GPU-only mode (pmndrs/bvh#8: the GPU's H-PLOC trees
+     * trace as fast as tinybvh's): with a GPU builder, tinybvh builds only the
+     * meshes the GPU can't give a usable tree (too big, too deep, a batch that
+     * failed, a deforming mesh whose layout readback failed), and the GPU trees
+     * stay. Each mesh's geometry is kept until its GPU tree is placed (for that
+     * fallback). True: every mesh is also built by tinybvh, and its tree
+     * replaces the GPU's (the swap), for a second build of every mesh and
+     * node-buffer headroom. `holdRefinements: true` turns it on when it is
+     * left out. Without a GPU builder (no subgroups, `gpuFirstTrees: false`)
+     * tinybvh builds every mesh either way: the declared fallback.
      */
     readonly refine?: boolean;
     /**
      * tinybvh's trees wait instead of replacing a mesh's GPU tree, until
      * {@link SceneTrees.releaseRefinements}. A mesh with no tree yet still takes
-     * tinybvh's. For tools that check a scene mid-swap. Default false.
+     * tinybvh's. For tools that check a scene mid-swap. Default false. It
+     * needs the swap, so it turns `refine` on unless `refine: false` is given.
      */
     readonly holdRefinements?: boolean;
     /**
@@ -1030,7 +1037,7 @@ export class SceneTrees {
     private readonly transferGeometry: boolean;
     private readonly mergeStatic: boolean;
     private readonly gpuMaxDepth: number;
-    /** Every mesh is also built by tinybvh (`refine`, default true). */
+    /** Every mesh is also built by tinybvh (`refine`, default false: GPU trees stay, tinybvh builds what the GPU refuses). */
     private readonly refine: boolean;
     private refinementHold: ((meshSlot: number) => boolean) | null;
     private firstTrees: FirstTreeBuilder | null;
@@ -1185,7 +1192,8 @@ export class SceneTrees {
         this.mergeStatic = options.mergeStaticInstances ?? (!this.appPositions && !this.instanceSource);
         this.gpuMaxDepth = options.gpuMaxDepth ?? GPU_TREE_MAX_DEPTH;
         this.timestamps = options.timestamps ?? false;
-        this.refine = options.refine ?? true;
+        // GPU-only by default (pmndrs/bvh#8); holding refinements asks for the swap.
+        this.refine = options.refine ?? options.holdRefinements === true;
         this.refinementHold = options.holdRefinements ? () => true : null;
         const workers = options.workers;
         if (workers && 'build' in workers) {
@@ -2614,6 +2622,15 @@ export class SceneTrees {
                 this.releaseOutputs(built.outputs);
                 continue;
             }
+            if (state.deforming && !built.layout) {
+                // A deforming mesh's refit (the GPU's, and setPoseCpu's) takes the tree's shape from its layout. Without it the mesh
+                // would stay in the pose it was built in, for good with refine: false (pmndrs/bvh#8): tinybvh's tree has one.
+                const reason = "the GPU tree came without its layout (the readback failed, or the first-tree builder ignored readLayouts), which a deforming mesh's refit needs";
+                this.warn(`@pmndrs/bvh: mesh ${built.slot}: ${reason}, so ${rebuild ? 'the mesh keeps its refit tree' : 'the mesh waits for tinybvh'}`);
+                refuse(built.slot, built.generation, reason);
+                this.releaseOutputs(built.outputs);
+                continue;
+            }
             report.finished(built.slot, built.generation, 'built', undefined, gpuMs);
             // The batch has read the mesh's arrays (GPU-only meshes keep theirs until now, for a fallback).
             this.gpuReadsGeometryLater.delete(built.slot);
@@ -3445,13 +3462,13 @@ export class SceneTrees {
             // No tree, or (replaceMesh) still the old geometry's: the pose waits for this geometry's tree.
             if (!placed || placed.generation !== state.generation) continue;
             if (!pose.layout) {
-                // The placed tree came without its layout (its readback failed, or a custom first-tree builder ignored readLayouts):
-                // the pose waits for the next tree that has one (tinybvh's refinement, or a drift rebuild).
+                // The placed tree came without its layout (a GPU tree that does is refused in finishGpuBatch, so this is a guard):
+                // the pose waits for the next tree that has one.
                 if (!this.cpuPoseLayoutWarned) {
                     this.cpuPoseLayoutWarned = true;
                     this.warn(
                         `@pmndrs/bvh: SceneTrees.setPoseCpu: mesh ${state.slot}'s placed tree (${placed.source}) has no layout on the CPU (the readback failed, or the first-tree builder ignored readLayouts), ` +
-                            "so its CPU pose waits for the next tree that has one (tinybvh's refinement: don't hold refinements forever)",
+                            'so its CPU pose waits for the next tree that has one',
                     );
                 }
                 continue;

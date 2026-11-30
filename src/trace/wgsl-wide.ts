@@ -262,7 +262,7 @@ function bvh4NodeStepWgsl(closest: boolean, anyHitOrder: 'far' | 'near', tFar: s
         let d3 = bvhTraceNodes[base + 3u];
         let p = bitcast<vec3f>(d0.xyz);
         let scale = bitcast<vec3f>(d1.xyz);
-        let entry = bvhWideEntryWords(p, scale, d0.w, d1.w, d2.x, d2.y, d2.z, d2.w, setup, tMin, ${tFar});
+        let entry = bvhWideEntryWords(p, scale, d0.w, d1.w, d2.x, d2.y, d2.z, d2.w, setup, boxNear, ${tFar});
         // A missing child (word 0) is never entered.
         let dist = select(entry, vec4f(BVH_BOX_MISS), d3 == vec4u(0u));
         var dist0 = dist.x;
@@ -307,6 +307,7 @@ function bvh4MeshWalkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrde
     return /* wgsl */ `
 fn ${closest ? 'bvhMeshClosest' : 'bvhMeshAny'}(instance: BvhInstance, setup: BvhRaySetup, tMin: f32, tMax: f32, meshVertexBase: u32${maskParameter}) -> ${closest ? 'BvhMeshHit' : 'bool'} {
     ${closest ? 'var best = BvhMeshHit(false, tMax, 0u, vec2f(0.0), true, 0u, 0u);' : ''}
+    let boxNear = tMin - abs(tMin) * BVH_RAY_TMIN_PADDING;   // the box tests' nearest (BVH_RAY_TMIN_PADDING, wgsl.ts)
     var stackSize = 0u;
     var node = 0u;
     ${boundedLoopWgsl('bvhStep')}
@@ -365,6 +366,7 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
     let worldSetup = bvhMakeRaySetup(ray.origin, ray.direction);
     var setup = worldSetup;
     let tMin = ${tMin};
+    let boxNear = tMin - abs(tMin) * BVH_RAY_TMIN_PADDING;   // the box tests' nearest (BVH_RAY_TMIN_PADDING, wgsl.ts)
     var insideInstance = false;
     var instance: BvhInstance;
     var meshVertexBase = 0u;
@@ -383,10 +385,10 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
             if (count == 0u) {
                 let topNode = bvhLoadTopLevelNode(firstTopLevelNode, index);
                 let tTop = ${boxFar};
-                let leftEntry = bvhBoxEntry(topNode.leftMin, topNode.leftMax, setup, tMin, tTop);
+                let leftEntry = bvhBoxEntry(topNode.leftMin, topNode.leftMax, setup, boxNear, tTop);
                 var rightEntry = BVH_BOX_MISS;
                 if (topNode.rightIndex != BVH_EMPTY_CHILD) {
-                    rightEntry = bvhBoxEntry(topNode.rightMin, topNode.rightMax, setup, tMin, tTop);
+                    rightEntry = bvhBoxEntry(topNode.rightMin, topNode.rightMax, setup, boxNear, tTop);
                 }
                 let leftReference = bvhMakeReference(topNode.leftIndex, topNode.leftCount);
                 let rightReference = bvhMakeReference(topNode.rightIndex, topNode.rightCount);
@@ -473,6 +475,7 @@ function cwbvhMeshWalkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrd
     return /* wgsl */ `
 fn ${closest ? 'bvhMeshClosest' : 'bvhMeshAny'}(instance: BvhInstance, setup: BvhRaySetup, tMin: f32, tMax: f32, meshVertexBase: u32${maskParameter}) -> ${closest ? 'BvhMeshHit' : 'bool'} {
     ${closest ? 'var best = BvhMeshHit(false, tMax, 0u, vec2f(0.0), true, 0u, 0u);' : ''}
+    let boxNear = tMin - abs(tMin) * BVH_RAY_TMIN_PADDING;   // the box tests' nearest (BVH_RAY_TMIN_PADDING, wgsl.ts)
     var stackSize = 0u;
     let negative = setup.inverseDirection < vec3f(0.0);
     let octant = select(0u, 4u, negative.x) | select(0u, 2u, negative.y) | select(0u, 1u, negative.z);
@@ -505,8 +508,8 @@ fn ${closest ? 'bvhMeshClosest' : 'bvhMeshAny'}(instance: BvhInstance, setup: Bv
         // Padded until the walk has a hit (BVH_RAY_TMAX_PADDING, wgsl.ts).
         let tFar = ${closest ? 'select(best.t, tMax * BVH_RAY_TMAX_PADDING, !best.found)' : 'tMax * BVH_RAY_TMAX_PADDING'};
         // Slots 0-3, then 4-7. Plane words: lo x n2.x|y, lo y n2.z|w, lo z n3.x|y, hi x n3.z|w, hi y n4.x|y, hi z n4.z|w.
-        let entryA = bvhWideEntryWords(p, scale, n2.x, n3.z, n2.z, n4.x, n3.x, n4.z, setup, tMin, tFar);
-        let entryB = bvhWideEntryWords(p, scale, n2.y, n3.w, n2.w, n4.y, n3.y, n4.w, setup, tMin, tFar);
+        let entryA = bvhWideEntryWords(p, scale, n2.x, n3.z, n2.z, n4.x, n3.x, n4.z, setup, boxNear, tFar);
+        let entryB = bvhWideEntryWords(p, scale, n2.y, n3.w, n2.w, n4.y, n3.y, n4.w, setup, boxNear, tFar);
         let hitmask = bvhCwbvhHitBits(n1.z, octantInverse4, entryA) | bvhCwbvhHitBits(n1.w, octantInverse4, entryB);
         ngroup = vec2u(n1.x, (hitmask & 0xff000000u) | (e4 >> 24u));
         let triangleBase = n1.y;
@@ -629,6 +632,7 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
     let worldSetup = bvhMakeRaySetup(ray.origin, ray.direction);
     ${closest ? 'var' : 'let'} farthest = ray.tMax;
     ${closest ? 'var' : 'let'} boxFarthest = ray.tMax * BVH_RAY_TMAX_PADDING;   // the box tests' farthest (BVH_RAY_TMAX_PADDING, wgsl.ts)
+    let boxNearest = ray.tMin - abs(ray.tMin) * BVH_RAY_TMIN_PADDING;   // the box tests' nearest (BVH_RAY_TMIN_PADDING, wgsl.ts)
 
     var stack: array<u32, BVH_STACK_SIZE>;
     var stackSize = 0u;
@@ -639,10 +643,10 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
         let index = current & BVH_REF_INDEX_MASK;
         if (count == 0u) {
             let node = bvhLoadTopLevelNode(firstTopLevelNode, index);
-            let leftEntry = bvhBoxEntry(node.leftMin, node.leftMax, worldSetup, ray.tMin, boxFarthest);
+            let leftEntry = bvhBoxEntry(node.leftMin, node.leftMax, worldSetup, boxNearest, boxFarthest);
             var rightEntry = BVH_BOX_MISS;
             if (node.rightIndex != BVH_EMPTY_CHILD) {
-                rightEntry = bvhBoxEntry(node.rightMin, node.rightMax, worldSetup, ray.tMin, boxFarthest);
+                rightEntry = bvhBoxEntry(node.rightMin, node.rightMax, worldSetup, boxNearest, boxFarthest);
             }
             let leftReference = bvhMakeReference(node.leftIndex, node.leftCount);
             let rightReference = bvhMakeReference(node.rightIndex, node.rightCount);

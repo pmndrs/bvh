@@ -34,6 +34,7 @@ async function setUp(options: Partial<SceneTreesOptions> = {}) {
         workers: { worker: 'never' },
         gpuMaxBatchBytes: Infinity,
         topLevel: 'cpu',
+        refine: true,
         ...options,
         firstTreeBuilder: new GpuFirstTrees(gpu.device, { hploc, triangleLeaves: options.triangleLeaves }),
     });

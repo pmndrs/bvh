@@ -48,7 +48,7 @@ async function setUp(options: Partial<SceneTreesOptions> & { timestampMs?: numbe
     const gpu: FakeGpu = createFakeGpu({}, { kernels: { bvhqQuantize: quantizeStandIn } });
     if (options.timestampMs !== undefined) addFakeTimestamps(gpu, options.timestampMs);
     const hploc = new FakeHploc(gpu.device);
-    const scene = await SceneTrees.create(gpu.device, { workers: { worker: 'never' }, gpuMaxBatchBytes: Infinity, ...options, firstTreeBuilder: new GpuFirstTrees(gpu.device, { hploc }) });
+    const scene = await SceneTrees.create(gpu.device, { refine: true, workers: { worker: 'never' }, gpuMaxBatchBytes: Infinity, ...options, firstTreeBuilder: new GpuFirstTrees(gpu.device, { hploc }) });
     const frame = () => {
         const encoder = gpu.createEncoder();
         scene.update(encoder);
@@ -240,7 +240,7 @@ describe('SceneTrees.rebuild', () => {
             },
         };
         const builds: SceneBuildEvent[] = [];
-        const scene = await SceneTrees.create(gpu.device, { firstTreeBuilder: builder, topLevel: 'cpu', workers: { worker: 'never' }, onBuild: (event) => builds.push(event) });
+        const scene = await SceneTrees.create(gpu.device, { refine: true, firstTreeBuilder: builder, topLevel: 'cpu', workers: { worker: 'never' }, onBuild: (event) => builds.push(event) });
         const frame = () => {
             const encoder = gpu.createEncoder();
             scene.update(encoder);
