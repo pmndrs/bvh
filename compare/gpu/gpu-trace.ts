@@ -37,6 +37,8 @@ import { MeshBVH, SAH } from 'three-mesh-bvh';
 import { BVHComputeData } from 'three-mesh-bvh/webgpu';
 import { oursTinyBvh } from '../adapters/ours.ts';
 import type { CompareGeometry, CompareRay } from '../adapters/types.ts';
+import { collapseLeaves, type CollapseRule } from '../core/collapse-leaves.ts';
+import { buildMeshBvhWithTmbvh } from '../../tests/gpu/pages/trace-bench/tmbvh-convert.ts';
 import { countOurs, countTheirs, type WorkPerRay } from './gpu-counts.ts';
 
 export type GpuMode = 'closest' | 'any';
@@ -74,12 +76,21 @@ export interface OursGpuOptions {
     readonly anyHitOrder?: AnyHitOrder;
     /** The scene's and the kernel's node format. Default: the library's (quantized since 2026-11-13). */
     readonly nodeFormat?: NodeFormat;
+    /** An experiment (`?leaf=N`): the tree's small subtrees made into leaves first (compare/core/collapse-leaves.ts). */
+    readonly collapse?: CollapseRule;
+    /** An experiment (`?tree=tmbvh`): three-mesh-bvh's SAH tree with this `targetLeafSize`, converted to our layout, under our walk. */
+    readonly tmbvhLeafSize?: number;
+    /** The tracer's id when it stands in another's slot. Default: by `anyHitOrder`. */
+    readonly id?: GpuTracer['id'];
 }
 
 export async function createOursGpu(device: GPUDevice, geometry: CompareGeometry, options: OursGpuOptions = {}): Promise<GpuTracer> {
-    const { anyHitOrder, nodeFormat } = options;
+    const { anyHitOrder, nodeFormat, collapse } = options;
     const tinyBvh = await oursTinyBvh();
-    const tree = buildMeshBvhWithTinyBvh({ positions: geometry.positions, indices: geometry.indices }, tinyBvh);
+    const built = options.tmbvhLeafSize
+        ? buildMeshBvhWithTmbvh({ positions: geometry.positions, indices: geometry.indices }, options.tmbvhLeafSize).bvh
+        : buildMeshBvhWithTinyBvh({ positions: geometry.positions, indices: geometry.indices }, tinyBvh);
+    const tree = collapse ? collapseLeaves(built, collapse) : built;
     const scene = assembleTraceScene([tree], [{ meshIndex: 0, instanceIndex: 0, objectToWorld: IDENTITY }], {}, nodeFormat ? { nodeFormat } : {});
     const buffers: TraceSceneBuffers = uploadTraceScene(device, scene, 'compare ours');
     const kernel = await TraceBatchKernel.create(device, { label: 'compare ours', rayMasks: false, hitNormal: false, anyHitOrder, nodeFormat });
@@ -89,8 +100,8 @@ export async function createOursGpu(device: GPUDevice, geometry: CompareGeometry
     const stampRead = timestamps ? device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
     const sets = new Map<GpuMode, { rays: GPUBuffer; results: GPUBuffer; read: GPUBuffer; count: number; bytes: number; packed: Float32Array }>();
     return {
-        id: anyHitOrder === 'larger' ? 'ours-larger' : 'ours',
-        name: `@pmndrs/bvh (TraceBatchKernel${anyHitOrder ? `, anyHitOrder '${anyHitOrder}'` : ''}${nodeFormat ? `, ${nodeFormat} nodes` : ''})`,
+        id: options.id ?? (anyHitOrder === 'larger' ? 'ours-larger' : 'ours'),
+        name: `@pmndrs/bvh (TraceBatchKernel${anyHitOrder ? `, anyHitOrder '${anyHitOrder}'` : ''}${nodeFormat ? `, ${nodeFormat} nodes` : ''}${collapse ? `, leaves of up to ${collapse.maxLeaf}` : ''}${options.tmbvhLeafSize ? `, three-mesh-bvh's tree` : ''})`,
         bytes: buffers.byteLength,
         bytesMethod: 'TraceSceneBuffers.byteLength: nodes, triangle records and the one-instance top level',
         timing: timestamps ? 'timestamps' : 'wall clock',

@@ -35,7 +35,14 @@ const anyLength = (set: string) => (set === 'outside' ? scale * 2 : scale * 0.25
 const params = new URLSearchParams(location.search);
 // ?nodeFormat=f32: ours on f32 nodes (the default before 2026-11-13; quantized now).
 const nodeFormat = params.get('nodeFormat') === 'f32' ? ('f32' as const) : undefined;
-const tracers: GpuTracer[] = [await createOursGpu(app.device, geometry, { nodeFormat }), await createOursGpu(app.device, geometry, { anyHitOrder: 'larger', nodeFormat }), await createTmbvhGpu(app.renderer, geometry)];
+// ?leaf=N (an experiment): the `ours-larger` slot is instead the default kernel on the tree with leaves of up to N (compare/core/collapse-leaves.ts).
+const leaf = Number(params.get('leaf') ?? 0);
+// ?tree=tmbvh (an experiment): that slot is the default kernel on three-mesh-bvh's SAH tree (leaf 10), converted to our layout.
+const theirTree = params.get('tree') === 'tmbvh';
+const second = theirTree
+    ? await createOursGpu(app.device, geometry, { nodeFormat, tmbvhLeafSize: 10, id: 'ours-larger' })
+    : leaf > 0 ? await createOursGpu(app.device, geometry, { nodeFormat, collapse: { maxLeaf: leaf }, id: 'ours-larger' }) : await createOursGpu(app.device, geometry, { anyHitOrder: 'larger', nodeFormat });
+const tracers: GpuTracer[] = [await createOursGpu(app.device, geometry, { nodeFormat }), second, await createTmbvhGpu(app.renderer, geometry)];
 const workPerRay: ({ set: string; mode: string; library: string } & WorkPerRay)[] = [];
 const all: Measurement[] = [];
 const packedBySet = new Map<string, Float32Array>();
