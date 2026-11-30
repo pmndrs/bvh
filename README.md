@@ -170,9 +170,11 @@ These rows predate the 2026-11 defaults (they used instanced trees and `f32` nod
 Chrome 157, 2026-11-13), Sponza's rays traced 1.24-1.67x faster on the merged tree, and closest hits 1.04-1.22x faster
 with quantized nodes.
 
-Memory, Sponza, bytes beyond the app's own geometry: 355.5 MiB in the default layout (quantized nodes) against
-three-mesh-bvh's 51.2 MiB, 225.5 MiB with indexed leaves as well (off by default). The GPU build's peak is capped at
-about the scene plus 256 MiB (613 MiB on Sponza, Apple M5, indicative).
+Memory, Sponza, what the GPU walk reads: 355.5 MiB in the default layout (quantized nodes, triangle records that carry
+their corners) against 214.3 MiB for three-mesh-bvh/webgpu, 1.7x; 225.5 MiB with indexed leaves (off by default: they
+cost 5-17% of the closest-hit rate). A CPU tree (`CpuMeshBvh`) is larger: 459.7 MiB against three-mesh-bvh's 50.6, or
+284.4 sharing the app's positions. The GPU build's peak is capped at about the scene plus 256 MiB (613 MiB on Sponza,
+Apple M5, indicative).
 
 How each number was measured, and the rest: [Builds and tracing](https://pmndrs.github.io/bvh/performance/builds-and-tracing)
 and [Memory](https://pmndrs.github.io/bvh/performance/memory). The RTX 3060 has run the 2026-11 trace benches (merged

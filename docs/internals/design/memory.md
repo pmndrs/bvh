@@ -52,7 +52,7 @@ Ours is the tinybvh tree set that `SceneTrees` settles on (`buildTraceScene` ove
 | three-mesh-bvh, CENTER, leaf 10, `indirect` | 32.0 | 97.8 |
 | Ours against defaults | 8.0x | 3.0x |
 
-These tables were made with `f32` nodes, the default until 2026-11-13. With quantized nodes, the default since (lever 3, "Quantized nodes" below), ours is 355.5 MiB beyond geometry and 456.8 in total on Sponza (6.9x and 3.0x three-mesh-bvh's defaults), and 169.9 and 235.7 on Bistro exterior (6.5x and 2.6x).
+These tables were made with `f32` nodes, the default until 2026-11-13. With quantized nodes, the default since (lever 3, "Quantized nodes" below), ours is 355.5 MiB beyond geometry and 456.8 in total on Sponza (6.9x and 3.0x three-mesh-bvh's defaults), and 169.9 and 235.7 on Bistro exterior (6.5x and 2.6x). Those ratios set our GPU scene against three-mesh-bvh's CPU tree. Against what its GPU walk binds (the tree and its storage copies of positions and index, 214.3 MiB on Sponza) ours is 1.66x; a CPU tree of ours against its CPU tree is 9.1x with records and 5.6x with `corners: 'positions'` (`docs/performance/memory.mdx`).
 
 Reading it:
 

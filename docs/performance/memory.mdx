@@ -10,35 +10,85 @@ Apple M5. Your own scene: read `trees.memory` (`resident`, `transient`, `peak`).
 
 ## Against three-mesh-bvh
 
-Two numbers per library:
+Compare like with like: what each library's **GPU walk** binds, and what each library's **CPU tree** holds. Setting our
+GPU scene against their CPU tree (355.5 against 51.2 MiB on Sponza, 6.9x) compares buffers that do different jobs: their
+CPU tree can't be traced on the GPU until its positions and index are uploaded as well.
 
-- **Beyond geometry:** bytes the BVH adds to the positions and indices the app already holds. three-mesh-bvh reuses
-  the positions and reorders the geometry's own index in place. Our triangle records copy the corners, so every byte
-  of ours counts.
-- **Total in memory:** that plus the app's geometry, counted once.
+### On the GPU: 1.7x
+
+What the walk reads, Sponza (5.74M triangles), RTX 3060 comparison run (`compare/gpu`):
+
+| | GPU MiB | Against theirs |
+| --- | ---: | ---: |
+| **Ours**, default layout (quantized nodes 92.6 + triangle records 263.0 + top level) | **355.5** | **1.66x** |
+| Ours, `f32` nodes (the default before 2026-11-13) | 448.1 | 2.09x |
+| Ours, quantized nodes and indexed leaves (indexed is off by default) | 225.5 | 1.05x |
+| three-mesh-bvh/webgpu (SAH tree, its storage copies of positions and index) | 214.3 | |
+
+The knot and the furnished room are the same shape: 6.2 against 3.6 MiB and 16.0 against 10.1.
+
+Why each part is the size it is:
+
+- **Triangle records, 48 bytes each, 74% of the scene.** A record carries its three corners (36 bytes), the original
+  triangle index, the flags, and one word that merged static meshes use for the source instance. The walk tests a
+  triangle from one read. Indexed leaves (16 bytes and a shared positions buffer) save 130 MiB on Sponza and cost
+  5-17% of the closest-hit rate on the RTX 3060, which is why they are an option and not the default.
+- **Nodes, 32 bytes each, 26%.** A quantized node holds two child boxes, so a box costs 16 bytes against
+  three-mesh-bvh's 32. We store about 3.6 times as many boxes, because tinybvh's SAH leaves hold about 1.9 triangles
+  against their 7. Our triangle test is watertight and costs more than theirs, so small leaves are the faster choice
+  for our walk: with leaves of up to 4 the nodes shrink by about a third (Sponza 355.5 to 317.7 MiB) and closest hits
+  slow by 4-8% (Apple M5, `compare/gpu ?leaf=4`, indicative); with three-mesh-bvh's own tree under our walk the rate
+  drops to 0.7-0.8x.
+
+Measured and not taken (Apple M5, `compare/gpu`, 2026-11-30, indicative; the RTX 3060 has not run them):
+
+| Change | Saves on Sponza | Closest-hit rate |
+| --- | ---: | --- |
+| Leaves of up to 4 triangles (subtrees collapsed after the build) | 37.8 MiB (11%) | 0.92-0.96x |
+| Leaves of up to 8 | about 60 MiB of the 92.6 MiB of nodes | 0.93-0.95x on the furnished room; not timed on Sponza |
+| A 40-byte record (nine corner floats and one word of index and flags, read as scalars) | 43.8 MiB (12%) | 0.93-0.96x |
+
+### On the CPU: 9x by default, 5.6x sharing positions
+
+`CpuMeshBvh`, bytes beyond the app's geometry (`compare:node`, i9-11900H run; the knot and the room give the same
+ratios):
+
+| Sponza | MiB | Against theirs (SAH) |
+| --- | ---: | ---: |
+| **Ours**, records (the `CpuMeshBvh` default) | 459.7 | 9.1x |
+| Ours, `corners: 'positions'` (what `/three`'s `BvhBoundsTree` keeps for indexed geometry) | 284.4 | 5.6x |
+| three-mesh-bvh, CENTER / SAH | 51.5 / 50.6 | |
+
+A CPU tree is the GPU layout as the builders write it: 64-byte `f32` nodes and 48-byte records. That is what lets one
+tree be queried on the CPU, uploaded and saved without a conversion, but it is not sized for CPU queries: the corner
+copy buys no measured query speed there (`corners: 'positions'` answers the same, bit for bit, at 0.91-1.06x the rate),
+and the CPU tree does not use the 32-byte nodes the GPU scenes default to. three-mesh-bvh reuses the app's positions,
+reorders its index in place and keeps one 32-byte box per 3.5 triangles. A static scene traced on the GPU keeps no CPU
+tree, so this is the cost of the CPU query API only.
+
+### Scene accounting
+
+The same GPU layouts by `tools/memory-breakdown.ts`, with the app's geometry counted once in the total, next to
+three-mesh-bvh's **CPU** tree (not what its GPU walk binds; that is the table above):
 
 | Sponza (5.74M triangles) | Beyond geometry | Total |
 | --- | ---: | ---: |
-| **Ours**, default layout (quantized nodes 92.6 + triangles 263.0 + top level) | **355.5** | **456.8** |
-| Ours, `f32` nodes (the default before 2026-11-13) | 448.1 | 549.4 |
-| Ours, quantized nodes and indexed leaves (indexed is off by default) | 225.5 | 326.8 |
-| three-mesh-bvh 0.9.18, defaults (CENTER, leaf 10) | 51.2 | 152.6 |
-| three-mesh-bvh, SAH, leaf 4 | 109.3 | 210.7 |
+| **Ours**, default layout | **355.5** | **456.8** |
+| Ours, `f32` nodes | 448.1 | 549.4 |
+| Ours, quantized nodes and indexed leaves | 225.5 | 326.8 |
+| three-mesh-bvh 0.9.18 CPU tree, defaults (CENTER, leaf 10) | 51.2 | 152.6 |
+| three-mesh-bvh CPU tree, SAH, leaf 4 | 109.3 | 210.7 |
 
 | Bistro exterior (2.83M triangles) | Beyond geometry | Total |
 | --- | ---: | ---: |
 | **Ours**, default layout | **169.9** | **235.7** |
 | Ours, `f32` nodes | 210.1 | 275.9 |
 | Ours, quantized and indexed | 115.3 | 181.1 |
-| three-mesh-bvh, defaults | 26.3 | 92.1 |
-| three-mesh-bvh, SAH, leaf 4 | 53.4 | 119.2 |
+| three-mesh-bvh CPU tree, defaults | 26.3 | 92.1 |
+| three-mesh-bvh CPU tree, SAH, leaf 4 | 53.4 | 119.2 |
 
-- Per triangle, we add 64.9 bytes (16.9 of nodes, 48 of record; 81.8 with `f32` nodes); three-mesh-bvh adds 9.3
-  (CENTER) to 20.0 (SAH leaf 4).
-- Our quantized nodes are 32 bytes with two child boxes and leaves of about 1.9 triangles (tinybvh's SAH);
-  three-mesh-bvh's are 32 bytes with one box and leaves of about 7. Small leaves are part of why the walk is fast.
-- The comparison counts what each library adds. An app that also keeps the geometry on the GPU for rendering holds it
-  either way.
+Per triangle, our GPU scene adds 64.9 bytes (16.9 of nodes, 48 of record; 81.8 with `f32` nodes); three-mesh-bvh's CPU
+tree adds 9.3 (CENTER) to 20.0 (SAH leaf 4).
 
 ## Where ours go
 
