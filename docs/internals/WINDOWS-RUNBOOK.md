@@ -371,3 +371,40 @@ Other rules, measured and not recommended: every tie right (the same on outside 
 - **A finer or per-subtree frame, or `f32` for meshes whose decoded SAH grows past a threshold:** would not help. The planes that tie differ by about 1e-6 m against a 1.2e-4 m step: no 16-bit grid keeps that, and the room's SAH growth (0.17%) is the smallest of the four scenes.
 
 To reproduce: `node --experimental-transform-types --no-warnings --import ./compare/node/register.mjs compare/node/closest-ties.ts furnished-room torus-knot sponza bistro-interior --rules left,face-right,right,larger,hybrid` (CPU), and `BVH_PAGE_QUERY='scene=furnished-room&full&counts' pnpm examples:smoke --filter compare-gpu --gpu nvidia` with and without `&nodeFormat=f32` (GPU).
+
+## 15. The triangle test's fast path, and the furnished room from inside. Apple M5, 2026-11-30; the RTX 3060 and the Intel UHD still to run
+
+Branch `triangle-test-fast-path` (not merged: the Windows GPUs gate it). `compare/RESULTS.md` had ours at 0.84-0.86x three-mesh-bvh/webgpu on the furnished room's closest hits from inside, cause open. The M5 shows the same gap (0.87x), so it was looked for there.
+
+**Not the order, not the leaves.** `compare/node/leaf-size.ts` (Node, no GPU; box tests / triangle tests / box tests of the slowest ray of each 32, room, inside rays): our tree 25.2 / 6.4 / 99.6; with leaves of up to 8, 24.5 / 7.3 / 94.7; three-mesh-bvh's SAH tree under our walk's order 22.2 / 15.9 / 89.8; its tree with leaf 4, 25.6 / 6.8 / 95.0. Tie rules change nothing on inside rays (`closest-ties.ts`), and three-mesh-bvh's split-axis order (`--order axis`) is level with ours on the room's inside rays, worse from outside (21.4 against 18.3 box tests) and 2% fewer box tests on Sponza's inside rays. The GPU's counted walks (`?counts`): ours 27.3 / 6.5 / 101 (two of the box tests are the one-instance top level), theirs 21.6 / 16.3 / 76.
+
+**The triangle test.** `compare/gpu ?tree=tmbvh` traces three-mesh-bvh's own tree with our kernel: the same work per ray as their walk (24.3 / 16.0 against 21.6 / 16.3), and 0.67x its rate on the room from inside, 0.79x on the knot. So a box test of ours is cheaper than theirs and a triangle test much dearer, which is also why tinybvh's small leaves suit our walk (`?leaf=8`: 0.93-0.95x on the room). The dear part is DIVERGENCES T1, the edge functions in a fixed corner order: with a plain edge function (not watertight on Metal) the room from inside went 192 to 221 Mrays/s, level with three-mesh-bvh.
+
+**The lever (DIVERGENCES T1b):** plain edge functions first, the ordered ones only for a triangle with an edge function too close to zero for its sign to be certain. M5, `compare/gpu`, `full`, Mrays/s before / after (ours over three-mesh-bvh):
+
+| Scene, rays | Before | After |
+| --- | --- | --- |
+| Room, closest, outside | 488 (1.93) | 514 (2.03) |
+| Room, closest, inside | 192 (0.875) | 205 (0.934) |
+| Room, any, inside | 510 (0.98) | 532 (1.03) |
+| Knot, closest, outside / inside | 186 (1.09) / 189 (1.09) | 193 (1.13) / 197 (1.13) |
+| Sponza, closest, outside / inside | 207 (1.05) / 172 (1.12) | 218 (1.10) / 178 (1.16) |
+| Sponza, any, outside / inside | 380 (1.27) / 299 (1.28) | 395 (1.32) / 309 (1.33) |
+
+`pnpm test` passes; `trace-oracle` (full) on the M5 gives the same slip, mismatch and one-ulp seam counts as `main`, field for field, except `maxTError`'s last digits. The M5 is the device T1 was written for (its compiler fuses), so it is the one that had to pass; the D3D12 compilers still have to be shown the new code.
+
+**To run on Windows** (each GPU; a failing oracle stops the pass):
+
+```
+git checkout triangle-test-fast-path
+pnpm test
+pnpm test:gpu:page trace-oracle,trace-inline,query-oracle,sdf-oracle,three-trace --gpu nvidia
+pnpm test:gpu:page trace-oracle,trace-inline,query-oracle,sdf-oracle,three-trace --gpu intel
+$env:BVH_PAGE_QUERY = 'scene=furnished-room&full&counts'; pnpm examples:smoke --filter compare-gpu --gpu nvidia --json room.json
+$env:BVH_PAGE_QUERY = 'scene=sponza&full';                pnpm examples:smoke --filter compare-gpu --gpu nvidia --json sponza.json
+$env:BVH_PAGE_QUERY = 'scene=torus-knot&full';            pnpm examples:smoke --filter compare-gpu --gpu nvidia --json knot.json
+```
+and the same three `compare-gpu` runs on `main` for the before column, two runs each, started cool. Then the surface-ray pages (section 2a) once on each branch. Decides: merge if the oracles pass on both GPUs and no measured set is slower than `main` beyond noise. **Dennis decides.**
+
+**Measured on the M5 and not built** (`docs/performance/memory.mdx`, "Measured and not taken"): larger leaves by collapsing subtrees (`?leaf=4`: 11% of Sponza's bytes for 0.92-0.96x closest hits), and a 40-byte triangle record read as scalars (12% for 0.93-0.96x; a throwaway patch, not kept).
+

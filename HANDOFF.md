@@ -53,6 +53,15 @@ Dennis called it: the phases are done enough to publish and to move the other pa
   - BVH4: share the quantization frame in H-PLOC's emit, measured against the 35.1 ms Sponza build. Step 3's `bvh-hploc-profile` gives the M5's baseline.
   - BVH5: a first-frame to steady-state readout in `vanilla/fast-first`, and shorter README routes.
 
+## Memory and GPU speed against three-mesh-bvh (2026-11-30, Apple M5)
+
+Dennis's priorities (2026-11-30): GPU speed first; GPU memory under 2x three-mesh-bvh's; a larger CPU tree is acceptable if each byte has a stated reason; CPU speed later.
+
+- **Memory, like for like** (`docs/performance/memory.mdx`): the GPU walk's buffers are 1.66x three-mesh-bvh/webgpu's on Sponza (355.5 against 214.3 MiB). The "7x" set our GPU scene against its CPU tree. A CPU tree of ours is 9.1x its CPU tree (5.6x with `corners: 'positions'`): 64-byte nodes and copied corners that buy no CPU query speed.
+- **The furnished room's closest hits from inside (0.85x): the triangle test.** Our watertight test costs more per triangle than their Möller-Trumbore, mostly T1's ordered edge functions. Branch `triangle-test-fast-path` uses them only near an edge (DIVERGENCES T1b): closest hits 1.03-1.07x on the M5, the room from inside 0.875x to 0.934x theirs, `trace-oracle` counts unchanged. **Waits for the RTX 3060 and Intel UHD** (WINDOWS-RUNBOOK section 15), then Dennis decides.
+- **Measured and not taken** (M5): leaves of up to 4 (11% of Sponza's bytes, 0.92-0.96x closest hits), a 40-byte triangle record (12%, 0.93-0.96x). Tools: `compare/node/leaf-size.ts`, `compare/gpu ?leaf=N` and `?tree=tmbvh`.
+- **CPU, planned, not started:** (1) CPU ray fast path: `node --cpu-prof` on the knot puts about a quarter of a closest-hit raycast in the ray setup, the hit's normal and allocation, the rest in the generic two-level walk; (2) `/three`'s `computeBoundsTree` keeping shared positions by default; (3) 32-byte nodes for `CpuMeshBvh`; (4) a top-level refit for moved objects in place of the rebuild; (5) larger leaves as a CPU-only option (refit and memory), since the CPU triangle test is not the GPU's bottleneck.
+
 ## The build-out (2026-11-14, Windows laptop).
 
 Dennis asked for full feature coverage as planned before more hand-offs. Everything below is on local `main` (not pushed): lint, typecheck, 842 unit tests, `docs:check`, `build` (licence checks) and `examples:build` pass. Every new GPU page and example passed on SwiftShader first, then in the clean run on the RTX 3060 and the Intel UHD (below; results in `docs/internals/WINDOWS-RUNBOOK.md`, section 9).
