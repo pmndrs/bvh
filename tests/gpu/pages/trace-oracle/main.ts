@@ -514,19 +514,24 @@ async function traceCase(
     oracleCase: OracleCase,
     variant: OracleVariant,
     exactTMax = true,
-): Promise<{ answers: GpuAnswers; built: BuiltScene; exactTMax: ExactTMaxReport | null }> {
+): Promise<{ answers: GpuAnswers; built: BuiltScene; exactTMax: ExactTMaxReport | null; exactTMin: ExactTMaxReport | null }> {
     const built = await buildScene(builder, oracleCase, variant);
     const buffers = uploadTraceScene(device, built.data, oracleCase.name);
     try {
         const encode: EncodeBatch = (encoder, batch) => kernel.encode(encoder, buffers, batch);
         const answers = await traceOnGpu(device, encode, oracleCase.rays, variant.hitNormal ?? true);
-        return { answers, built, exactTMax: exactTMax ? await traceAtExactTMax(device, encode, oracleCase.rays, answers) : null };
+        return {
+            answers,
+            built,
+            exactTMax: exactTMax ? await traceAtExactBound(device, encode, oracleCase.rays, answers, 'tMax') : null,
+            exactTMin: exactTMax ? await traceAtExactBound(device, encode, oracleCase.rays, answers, 'tMin') : null,
+        };
     } finally {
         buffers.destroy();
     }
 }
 
-/** What the exact-tMax pass found: rays re-traced, and those that lost their hit. */
+/** What an exact-bound pass (tMax or tMin at the hit's own t) found: rays re-traced, and those that lost their hit. */
 interface ExactTMaxReport {
     rays: number;
     closestLost: number;
@@ -540,9 +545,11 @@ interface ExactTMaxReport {
  * Issue pmndrs/bvh#4: every ray that hit is traced again with `tMax` set to the f32 `t`
  * the walk returned. The range is inclusive, so both walks must find that hit again, the
  * closest at the same `t`. A slab test whose entry distance rounds a few ulps past `tMax`
- * loses it.
+ * loses it. Issue pmndrs/bvh#7 is the lower side's twin (`bound: 'tMin'`): `tMin` is set to
+ * the hit's `t` and `tMax` stays the ray's own; a slab test whose exit distance rounds a few
+ * ulps below `tMin` loses the hit.
  */
-async function traceAtExactTMax(device: GPUDevice, encode: EncodeBatch, packedRays: Float32Array, answers: GpuAnswers): Promise<ExactTMaxReport> {
+async function traceAtExactBound(device: GPUDevice, encode: EncodeBatch, packedRays: Float32Array, answers: GpuAnswers, bound: 'tMax' | 'tMin'): Promise<ExactTMaxReport> {
     const indices: number[] = [];
     const distances: number[] = [];
     for (let index = 0; index < packedRays.length / 8; index++) {
@@ -556,7 +563,7 @@ async function traceAtExactTMax(device: GPUDevice, encode: EncodeBatch, packedRa
     const rays = new Float32Array(indices.length * 8);
     indices.forEach((index, at) => {
         rays.set(packedRays.subarray(index * 8, index * 8 + 8), at * 8);
-        rays[at * 8 + 7] = distances[at];
+        rays[at * 8 + (bound === 'tMax' ? 7 : 3)] = distances[at];
     });
     const again = await traceOnGpu(device, encode, rays, answers.hitNormal);
     indices.forEach((index, at) => {
@@ -660,6 +667,8 @@ await runGpuTest(async ({ device, log }) => {
     const seamLeaks: Record<string, { slipped: number; slippedAny: number; referenceMisses: number }> = {};
     /** Issue #4: hits re-traced with tMax at their own t, over every variant and case. */
     const exactTMaxTotals = { rays: 0, closestLost: 0, anyLost: 0, closestMoved: 0 };
+    /** Issue #7: the same hits re-traced with tMin at their own t. */
+    const exactTMinTotals = { rays: 0, closestLost: 0, anyLost: 0, closestMoved: 0 };
     endPhase('references');
     for (const variant of VARIANTS) {
         const gpuBuilder = variant.treeSource === 'gpu-lbvh' || variant.treeSource === 'gpu-hploc' ? gpuBuilders.get(variant.treeSource) : undefined;
@@ -700,6 +709,17 @@ await runGpuTest(async ({ device, log }) => {
                 failures.push(
                     `[${variant.name}] ${oracleCase.name}: at tMax = the hit's own t, ${exactTMax.closestLost} closest and ${exactTMax.anyLost} any hits of ${exactTMax.rays} were lost, ` +
                         `${exactTMax.closestMoved} closest moved (rays ${exactTMax.firstLost.join(', ')})`,
+                );
+            }
+            const exactTMin = traced.exactTMin!;
+            exactTMinTotals.rays += exactTMin.rays;
+            exactTMinTotals.closestLost += exactTMin.closestLost;
+            exactTMinTotals.anyLost += exactTMin.anyLost;
+            exactTMinTotals.closestMoved += exactTMin.closestMoved;
+            if (exactTMin.closestLost + exactTMin.anyLost + exactTMin.closestMoved > 0) {
+                failures.push(
+                    `[${variant.name}] ${oracleCase.name}: at tMin = the hit's own t, ${exactTMin.closestLost} closest and ${exactTMin.anyLost} any hits of ${exactTMin.rays} were lost, ` +
+                        `${exactTMin.closestMoved} closest moved (rays ${exactTMin.firstLost.join(', ')})`,
                 );
             }
 
@@ -859,6 +879,7 @@ await runGpuTest(async ({ device, log }) => {
         hooks,
         oneUlpSeamLeaks: seamLeaks,
         exactTMax: exactTMaxTotals,
+        exactTMin: exactTMinTotals,
         materialHits: Object.fromEntries(materialHitsByVariant),
         ownMaterialHits: Object.fromEntries(ownMaterialHitsByVariant),
         traceStorageBuffers: TRACE_MODULE_ENTRIES.length,
