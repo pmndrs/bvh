@@ -11,6 +11,9 @@
  * which cancels its tinybvh build). tinybvh's trees are held each round, so
  * the new meshes are first traced on their run-time GPU trees: then the GPU
  * walk must agree with the CPU-assembled scene; and again after the swap. Merged instances must refuse to move, hide or go.
+ * Each round also gives one mesh with instances new geometry (`replaceMesh`, pmndrs/bvh#9): after the
+ * update that starts its builds the walk must still see its old shape, and after its new tree is placed
+ * the new one, with its instances as they were.
  *
  * The scene and the kernel are made with the defaults (merged static instances on, quantized
  * nodes), so the page also checks that the defaults pair; the CPU reference is `f32`.
@@ -166,9 +169,18 @@ await runGpuTest(
                 scene.removeMesh(brief);
                 meshGeometry.delete(brief);
             }
+            // New geometry for a mesh with instances: rays see its old shape until its new tree is placed.
+            const candidates = [...new Set([...live.values()].filter((instance) => !merged.has(instance.handle) && meshGeometry.has(instance.mesh)).map((instance) => instance.mesh))];
+            const reshaped = candidates[round % candidates.length];
+            const reshapedGeometry = newGeometry();
+            scene.replaceMesh(reshaped, reshapedGeometry);
             frame();
+            await check(`round ${round} reshaped, old tree`, true);
+            if (scene.meshStatus(reshaped).builtBy === null) failures.push(`round ${round}: the reshaped mesh lost its old tree before its new one came`);
             await scene.whenBuilt();
             frame();
+            meshGeometry.set(reshaped, reshapedGeometry);
+            for (const instance of [...live.values()]) if (instance.mesh === reshaped) live.set(instance.handle, { ...instance, geometry: reshapedGeometry });
             await check(`round ${round} first trees`, true);
             if (scene.counts.onGpuTrees === 0) failures.push(`round ${round}: no mesh was on a GPU tree after the first update`);
             await settle();

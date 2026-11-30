@@ -20,6 +20,12 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
   to `addMesh` (a deforming mesh's deform box), not an empty one at the origin.
 - **Per-pass timestamps**: `update(encoder, { topLevelTimestampWrites, meshRefitTimestampWrites })` times the top
   level's refit pass and the deforming meshes' refit pass alone; `update` returns which it recorded.
+- **New geometry for a mesh** ([#9](https://github.com/pmndrs/bvh/issues/9)): `SceneTrees.replaceMesh(mesh, geometry,
+  options)` reshapes an existing mesh in place, as ddgi re-uploads a mesh slot. Its instances stay; rays see its current
+  tree until the new geometry's first tree is placed (`onTree` with `reshaped: true`), and the top level keeps its
+  shape. Late trees of older geometry are dropped by their generation, a mesh reshaped again while it builds keeps only
+  its newest geometry, and a deforming mesh's refit takes the new tree's shape (`options.deforming` can also start or
+  stop a mesh deforming). Meshes merged away into static groups refuse it.
 
 ## 0.1.1
 

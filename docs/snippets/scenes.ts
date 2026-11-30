@@ -161,6 +161,17 @@ export function runtimeChanges(trees: SceneTrees, lamp: MeshGeometry, matrix: Fl
     // #endregion
 }
 
+export function replaceMesh(trees: SceneTrees, closedCabinet: MeshGeometry, openCabinet: MeshGeometry, matrix: Float32Array): void {
+    // #region replace-mesh
+    const cabinet = trees.addMesh(closedCabinet);
+    trees.addInstance({ mesh: cabinet, objectToWorld: matrix });
+
+    // Later: new geometry for the same handle. Its instances stay; rays see the closed cabinet
+    // until the open one's first tree is placed, at a later update (onTree: reshaped: true).
+    trees.replaceMesh(cabinet, openCabinet);
+    // #endregion
+}
+
 export async function mergedStatic(device: GPUDevice, room: readonly MeshGeometry[], matrices: readonly Float32Array[]): Promise<SceneTrees> {
     // #region merged-static
     const trees = await SceneTrees.create(device); // mergeStaticInstances is on by default

@@ -22,6 +22,14 @@
  *   Node and triangle buffers grow by doubling (growable-storage.ts); a
  *   growth bumps {@link SceneTrees.version}, so bind groups are made again
  *   (nothing recompiles).
+ * - **New geometry for a mesh** ({@link SceneTrees.replaceMesh},
+ *   pmndrs/bvh#9), as ddgi re-uploads a mesh slot: the mesh's generation is
+ *   bumped and its builds start at the next update, as a new mesh's do. Its
+ *   instances are untouched, and rays keep seeing its current tree until the
+ *   new version's first tree is placed, in place of it: only the mesh's range
+ *   and its mesh-table entry change, so the top level needs no new shape. A
+ *   tree of an older version that comes late is dropped by its generation;
+ *   a mesh reshaped again while its builds run keeps only its newest version.
  * - **The top level** is `GpuTopLevel` (refit on the GPU, shapes from a
  *   worker) on a device with subgroups, and the CPU top level
  *   (`buildTopLevel`, rebuilt on this thread when something changed) without.
@@ -471,8 +479,10 @@ export interface SceneTreeEvent {
     /** The merged group's index, or null. */
     readonly group: number | null;
     readonly builtBy: TreeBuilder;
-    /** The tree it replaced: `'gpu'` for a swap, null for a first tree. */
+    /** The tree it replaced: `'gpu'` for a swap, null for a first tree. With {@link reshaped}, the old geometry's tree (whichever builder made it). */
     readonly replaced: TreeBuilder | null;
+    /** The first tree of new geometry ({@link SceneTrees.replaceMesh}), in place of the old geometry's tree (`replaced`). Not a swap. A mesh reshaped before it had a tree gets a plain first tree. */
+    readonly reshaped: boolean;
     /** Why the mesh's first tree didn't come from the GPU (no subgroups, refused, too deep, tinybvh was faster, ...), or null. */
     readonly fallbackReason: string | null;
     readonly triangleCount: number;
@@ -1055,6 +1065,8 @@ export class SceneTrees {
     private readonly quantizeOnEmit: boolean;
     /** Removed meshes' position ranges, freed at the next update. */
     private releasePositionsAtUpdate: { offset: number; count: number }[] = [];
+    /** Indexed: position ranges of a reshaped mesh's older versions, which its placed tree still reads; freed once its current version's tree is placed. */
+    private readonly olderPositions = new Map<number, { offset: number; count: number }[]>();
     private readonly gpuTopLevel: GpuTopLevel | null;
     /** The app's own instance table (`instanceSource`), or null: instances come through `addInstance`. */
     private readonly instanceSource: GpuTopLevelInstanceSource | null;
@@ -1520,6 +1532,9 @@ export class SceneTrees {
             this.forgetTree(mesh);
         }
         if (state.vertices && this.positions) this.releasePositionsAtUpdate.push(state.vertices);
+        // A reshaped mesh's older positions, which its placed tree read (replaceMesh).
+        for (const range of this.olderPositions.get(mesh) ?? []) this.releasePositionsAtUpdate.push(range);
+        this.olderPositions.delete(mesh);
         this.deforming?.meshRemoved(mesh);
         this.pendingCpuPoses.delete(mesh);
         this.meshes.delete(mesh);
@@ -1531,6 +1546,100 @@ export class SceneTrees {
         this.cpuTopLevelStale = true;
         this.reconcileReserve();
         this.notifyWaiters();
+    }
+
+    /**
+     * Gives an existing mesh new geometry (another shape, another triangle
+     * count), as `addMesh` gives a new one: its builds start at the next
+     * {@link update}, GPU first, then tinybvh's, and are reported to `onBuild`
+     * as any mesh's. The mesh keeps its handle and its instances, which are
+     * untouched: rays keep seeing its current tree until the new geometry's
+     * first tree is placed, and then see the new one in the same update.
+     * Only the mesh's range and its top-level mesh entry change, so no new
+     * top-level shape is built. `onTree` reports that tree with
+     * `reshaped: true` (and `replaced`, the old geometry's tree), and
+     * `onTrianglesWritten` names its records as any placement's. `whenBuilt`
+     * and `building` wait for it, as for a new mesh's first tree.
+     *
+     * A tree of the old geometry that arrives later (a GPU batch, a tinybvh
+     * build, an app's tree from {@link placeTree}) is dropped. Its tinybvh
+     * build is cancelled. A mesh reshaped again before its new tree is
+     * placed keeps only its newest geometry waiting: an older one's builds
+     * are cancelled or ignored.
+     *
+     * `options.deforming` left out keeps the mesh's kind (a deforming mesh's
+     * deform box becomes the new geometry's box); given, it says whether the
+     * new geometry deforms, as in `addMesh`, so a mesh can start or stop
+     * deforming. The old geometry's refit stops at once: its tree keeps the
+     * pose it was last refit to, and its top-level box, until the new tree
+     * replaces it. A deforming new geometry's refit takes the new tree's shape
+     * when it is placed: poses given from now on are the new geometry's
+     * ({@link setPose}, {@link setPoseCpu}) and wait for it. With `positionsBuffer`, `vertexBase`
+     * is required, as in `addMesh`: rays read the old tree's vertices at the
+     * old base until the new tree is placed, so give the new vertices
+     * elsewhere, or keep the old ones until `onTree` says it is in.
+     *
+     * Throws a RangeError for a mesh merged away into a static group (only
+     * its merged instances used it, and the group's world-space geometry
+     * keeps the old shape: add instances of a mesh you will reshape with
+     * `static: false`), and for geometry `addMesh` would refuse. Reshaped
+     * before the first update, a mesh merges with its new geometry. The
+     * geometry is read at the next update, as `addMesh`'s is.
+     */
+    replaceMesh(mesh: number, geometry: MeshGeometry, options: SceneMeshOptions = {}): void {
+        this.checkLive();
+        const state = this.meshes.get(mesh);
+        const where = 'SceneTrees.replaceMesh';
+        if (!state || state.group >= 0) throw new RangeError(`${where}: no mesh ${mesh}`);
+        if (state.mergedInto !== null) {
+            throw new RangeError(
+                `${where}: mesh ${mesh} was merged away into static group ${state.mergedInto} (its instances are baked into the group's world-space geometry); ` +
+                    'add the mesh again with addMesh for new geometry, and add instances of a mesh you will reshape with static: false',
+            );
+        }
+        const triangleCount = countTriangles(geometry);
+        checkTriangleFlags(geometry.triangleFlags, triangleCount, where);
+        const materialCodes = triangleMaterialCodes(geometry.triangleMaterials, triangleCount, where);
+        if (triangleCount === 0) throw new RangeError(`${where}: the mesh has no triangles`);
+        // Left out, the mesh keeps its kind; given, the new geometry deforms or not (gi's updateMesh can switch it).
+        const asked = options.deforming;
+        const deforming = asked === undefined ? state.deforming : asked !== false;
+        const vertices = this.appVerticesOf(geometry, options, deforming);
+        const flags = deforming && this.deforming && (geometry.triangleFlags || geometry.triangleMaterials) ? packedTriangleFlags(geometry, triangleCount, where) : null;
+
+        // Checked: from here on nothing throws. The old version's builds are cancelled, or dropped by their generation when they come.
+        state.abort?.abort();
+        this.retirePositions(state);
+        const next = this.newMeshSlot(mesh, -1, geometry, triangleCount, deforming, materialCodes);
+        next.generation = state.generation + 1;
+        next.users = state.users;
+        next.vertices = vertices;
+        this.meshes.set(mesh, next);
+        if (this.deforming) {
+            // The old geometry's refit goes now: its tree keeps the pose it was last refit to (and its top-level box) until
+            // the new tree replaces it. The new geometry's refit, if it deforms, has no tree until then (treePlaced).
+            if (state.deforming) this.deforming.meshRemoved(mesh);
+            if (deforming) this.deforming.meshAdded(mesh, triangleCount, typeof asked === 'object' ? asked.bounds : next.bounds, flags);
+        }
+        this.pendingCpuPoses.delete(mesh);
+        if (!this.newMeshes.includes(mesh)) this.newMeshes.push(mesh);
+        this.reconcileReserve();
+    }
+
+    /**
+     * Indexed, the scene's own positions: a reshaped mesh's old version's
+     * range. Kept while its placed tree reads it (freed once the new
+     * version's tree is placed), else freed at the next update.
+     */
+    private retirePositions(state: MeshSlot): void {
+        if (!this.positions || !state.vertices) return;
+        if (this.placed.get(state.slot)?.generation === state.generation) {
+            const older = this.olderPositions.get(state.slot) ?? [];
+            older.push(state.vertices);
+            this.olderPositions.set(state.slot, older);
+        } else {
+            this.releasePositionsAtUpdate.push(state.vertices);
+        }
     }
 
     /** Adds an instance of a mesh. It becomes visible to rays once its mesh has a tree and (GPU top level) a shape holds it. */
@@ -2462,7 +2571,7 @@ export class SceneTrees {
             const state = this.currentState(built.slot, built.generation);
             if (!state || built.tree.maxDepth > this.gpuMaxDepth) {
                 if (state) refuse(built.slot, built.generation, `the GPU tree is ${built.tree.maxDepth} levels deep, more than gpuMaxDepth (${this.gpuMaxDepth})`);
-                else report.finished(built.slot, built.generation, 'cancelled', 'the mesh was removed', gpuMs);
+                else report.finished(built.slot, built.generation, 'cancelled', this.goneReason(built.slot), gpuMs);
                 // Never copied: let go at once (a capped build's next batch waits for it).
                 this.releaseOutputs(built.outputs);
                 continue;
@@ -2527,7 +2636,7 @@ export class SceneTrees {
             if (current) {
                 current.abort = null;
                 let wide: { binary: MeshBvh; tree: WideMeshTree } | undefined;
-                if (bvh && this.hasAppTree(state.slot)) {
+                if (bvh && this.hasAppTree(state.slot, generation)) {
                     // The app placed the mesh's tree (placeTree) after this build had already answered: it is final.
                     report.finished(state.slot, generation, 'cancelled', "the app placed the mesh's tree");
                     bvh = null;
@@ -2557,7 +2666,7 @@ export class SceneTrees {
                 current.tinybvh = bvh ? 'built' : 'failed';
                 if (bvh) this.arrived.push({ source: 'tinybvh', slot: state.slot, generation, bvh, ...(wide ? { wide } : {}) });
             } else {
-                report.finished(state.slot, generation, 'cancelled', 'the mesh was removed');
+                report.finished(state.slot, generation, 'cancelled', this.goneReason(state.slot));
             }
             this.notifyWaiters();
         };
@@ -2570,9 +2679,20 @@ export class SceneTrees {
         });
     }
 
-    /** The app placed the mesh's tree, or one waits for the next update (placeTree). */
-    private hasAppTree(slot: number): boolean {
-        return this.placed.get(slot)?.app === true || this.arrived.some((tree) => tree.source === 'tinybvh' && tree.app === true && tree.slot === slot);
+    /** The app placed the mesh's tree, or one waits for the next update (placeTree), for this version of the mesh. */
+    private hasAppTree(slot: number, generation: number): boolean {
+        const placed = this.placed.get(slot);
+        return (placed?.app === true && placed.generation === generation) || this.arrived.some((tree) => tree.source === 'tinybvh' && tree.app === true && tree.slot === slot && tree.generation === generation);
+    }
+
+    /** Why a build's mesh version is gone: the mesh was removed, or given new geometry. */
+    private goneReason(slot: number): string {
+        return this.meshes.has(slot) ? 'the mesh was given new geometry (replaceMesh)' : 'the mesh was removed';
+    }
+
+    /** The mesh has a tree of its current geometry placed: a reshaped mesh's old tree doesn't count (replaceMesh). */
+    private hasCurrentTree(state: MeshSlot): boolean {
+        return this.placed.get(state.slot)?.generation === state.generation;
     }
 
     private currentState(slot: number, generation: number): MeshSlot | undefined {
@@ -2591,7 +2711,8 @@ export class SceneTrees {
         const loadBatchBuilding = adoptionPending && this.loadBatchBuilding();
         for (const state of this.meshes.values()) {
             if (state.mergedInto !== null || !this.inUse(state)) continue;
-            if (this.placed.has(state.slot)) continue;
+            // A reshaped mesh's old tree doesn't count: it waits for its current geometry's first tree.
+            if (this.hasCurrentTree(state)) continue;
             // An arrived tree counts (it is placed at the next update), except a tinybvh tree that waits: the same rule as takeArrived's.
             const waitsForGpu = this.tinybvhTreeWaits(state, state.gpu === 'building', adoptionPending, loadBatchBuilding);
             const gpuWaits = loadBatchBuilding && this.deformingSlot(state.slot);
@@ -2612,7 +2733,7 @@ export class SceneTrees {
      * build hasn't arrived takes tinybvh's tree rather than wait behind it.
      */
     private tinybvhTreeWaits(state: MeshSlot, gpuTreeFirst: boolean, waitForAdoption: boolean, loadBatchBuilding: boolean): boolean {
-        if (this.outputsWaitingForUpdate.size > 0 && state.gpu === 'building' && !this.placed.has(state.slot)) return false;
+        if (this.outputsWaitingForUpdate.size > 0 && state.gpu === 'building' && !this.hasCurrentTree(state)) return false;
         return (gpuTreeFirst && this.holdsRefinement(state.slot)) || (waitForAdoption && (state.gpu === 'building' || loadBatchBuilding));
     }
 
@@ -2699,7 +2820,7 @@ export class SceneTrees {
         for (const tree of taken) {
             if (tree.source !== 'tinybvh' || tree.app) continue;
             const state = this.meshes.get(tree.slot)!;
-            if (!this.placed.has(tree.slot) && state.gpu === 'building' && state.fallbackReason === null) state.fallbackReason = "tinybvh's tree arrived before the GPU's";
+            if (!this.hasCurrentTree(state) && state.gpu === 'building' && state.fallbackReason === null) state.fallbackReason = "tinybvh's tree arrived before the GPU's";
         }
         this.arrived = waiting;
         return taken;
@@ -2743,10 +2864,10 @@ export class SceneTrees {
      * untouched and the scene as it was (the trees stay queued for the next update).
      */
     private placeTrees(encoder: GPUCommandEncoder, arrived: readonly ArrivedTree[]): void {
-        const replaced = new Map<number, TreeBuilder>();
+        const replaced = new Map<number, ReplacedTree>();
         for (const tree of arrived) {
             const old = this.placed.get(tree.slot);
-            if (old) replaced.set(tree.slot, builtBy(old));
+            if (old) replaced.set(tree.slot, { builtBy: builtBy(old), generation: old.generation });
         }
 
         if (this.gpuTreeOutputs === 'adopt') {
@@ -2972,7 +3093,7 @@ export class SceneTrees {
         let triangles = 0;
         let meshes = 0;
         for (const state of this.meshes.values()) {
-            if (state.gpu === 'building' && !this.placed.has(state.slot) && !arriving.has(state.slot)) {
+            if (state.gpu === 'building' && !this.hasCurrentTree(state) && !arriving.has(state.slot)) {
                 triangles += state.triangleCount + this.leadingOf(state.slot, state.triangleCount);
                 meshes++;
             }
@@ -3173,7 +3294,7 @@ export class SceneTrees {
     }
 
     /** The adopt lever: the batch's output buffers become the storage, with its trees in place. */
-    private adoptLoadBatch(encoder: GPUCommandEncoder, trees: readonly GpuArrivedTree[], replaced: ReadonlyMap<number, TreeBuilder>): void {
+    private adoptLoadBatch(encoder: GPUCommandEncoder, trees: readonly GpuArrivedTree[], replaced: ReadonlyMap<number, ReplacedTree>): void {
         for (const tree of trees) this.releaseTree(tree.slot);
         this.adoptOutputs(trees[0].built.outputs, trees);
         for (const tree of trees) {
@@ -3234,7 +3355,7 @@ export class SceneTrees {
         const stride = positionStrideFloats(this.positionLayout);
         const pending = states.filter((state) => state.vertices === null);
         const counts = pending.map((state) => state.geometry!.positions.length / 3);
-        const residents = [...this.meshes.values()].flatMap((state) => (state.vertices ? [state.vertices] : [])).concat(this.releasePositionsAtUpdate);
+        const residents = [...this.meshes.values()].flatMap((state) => (state.vertices ? [state.vertices] : [])).concat(this.releasePositionsAtUpdate, ...this.olderPositions.values());
         let offsets = counts.map((count) => positions.allocate(Math.max(1, count)));
         if (offsets.some((offset) => offset === null)) {
             // Give back what fitted, then check before growing: a throw leaves the storage as it was.
@@ -3289,7 +3410,8 @@ export class SceneTrees {
             const pose = state.cpuPose!;
             if (!pose.positions) continue;
             const placed = this.placed.get(state.slot);
-            if (!placed) continue;
+            // No tree, or (replaceMesh) still the old geometry's: the pose waits for this geometry's tree.
+            if (!placed || placed.generation !== state.generation) continue;
             if (!pose.layout) {
                 // The placed tree came without its layout (its readback failed, or a custom first-tree builder ignored readLayouts):
                 // the pose waits for the next tree that has one (tinybvh's refinement, or a drift rebuild).
@@ -3372,7 +3494,8 @@ export class SceneTrees {
     /** A placed mesh's box in the top level, for every instance of it at the next update. */
     private moveTopLevelBox(mesh: number, box: ArrayLike<number>): void {
         const placed = this.placed.get(mesh);
-        if (!placed) return;
+        // A reshaped mesh's old tree keeps its box: the new deform box is the new geometry's.
+        if (!placed || placed.generation !== this.meshes.get(mesh)?.generation) return;
         if (placed.bounds.every((value, k) => value === box[k])) return;
         const moved: PlacedTree = { ...placed, bounds: Array.from({ length: 6 }, (_, k) => box[k]) };
         this.placed.set(mesh, moved);
@@ -3412,8 +3535,11 @@ export class SceneTrees {
         this.retiredStaging.push(staging);
     }
 
-    private recordPlacement(tree: ArrivedTree, size: TreeSize, nodeOffset: number, triangleOffset: number, replaced: TreeBuilder | null, triangleLeading = 0): void {
+    private recordPlacement(tree: ArrivedTree, size: TreeSize, nodeOffset: number, triangleOffset: number, old: ReplacedTree | null, triangleLeading = 0): void {
         const state = this.meshes.get(tree.slot)!;
+        const replaced = old?.builtBy ?? null;
+        // The first tree of new geometry (replaceMesh), in place of the old geometry's tree: not a swap.
+        const reshaped = old !== null && old.generation !== tree.generation;
         // A deforming mesh's box in the top level is the box every pose stays in, so a pose never changes the top level.
         const box = this.deforming?.deformBox(tree.slot);
         const placed: PlacedTree = {
@@ -3430,6 +3556,9 @@ export class SceneTrees {
         };
         this.placed.set(tree.slot, placed);
         this.trianglesWritten.set(tree.slot, 'placed');
+        // The older versions' positions are read by nothing now (frames recorded before may still: freed at the next update).
+        for (const range of this.olderPositions.get(tree.slot) ?? []) this.releasePositionsAtUpdate.push(range);
+        this.olderPositions.delete(tree.slot);
         this.deepestMeshStale = true;
         this.gpuTopLevel?.setMeshTree(tree.slot, placed);
         // Wide scenes: the refit runs on the binary tree (tinybvh's before the collapse; a GPU tree's read back), through the wide tree's map.
@@ -3448,7 +3577,7 @@ export class SceneTrees {
             state.cpuPose.moved = false;
             if (state.cpuPose.positions !== null) this.pendingCpuPoses.add(tree.slot);
         }
-        if (replaced === 'gpu' && tree.source === 'tinybvh' && !placed.app) this.swaps++;
+        if (replaced === 'gpu' && tree.source === 'tinybvh' && !placed.app && !reshaped) this.swaps++;
         // GPU-only: the mesh's geometry kept for a fallback is let go once a tree from either builder is in.
         if (!this.refine && state.geometry !== null && state.tinybvh === 'none' && state.gpu !== 'building') state.geometry = null;
         this.onTree?.({
@@ -3456,7 +3585,8 @@ export class SceneTrees {
             group: state.group >= 0 ? state.group : null,
             builtBy: builtBy(placed),
             replaced,
-            fallbackReason: tree.source === 'tinybvh' && !placed.app && replaced === null ? state.fallbackReason : null,
+            reshaped,
+            fallbackReason: tree.source === 'tinybvh' && !placed.app && (replaced === null || reshaped) ? state.fallbackReason : null,
             triangleCount: placed.triangleCount,
             ms: performance.now() - state.startedAt,
         });
@@ -3653,6 +3783,12 @@ function builtBy(tree: PlacedTree): TreeBuilder {
 
 function checkMaterial(material: number | undefined): void {
     materialCode(material, -1);
+}
+
+/** A placed tree a placement replaces: who built it, and for which version of its mesh. */
+interface ReplacedTree {
+    readonly builtBy: TreeBuilder;
+    readonly generation: number;
 }
 
 /** Reports one call's builds to `onBuild` ({@link SceneTrees.buildReporter}). */
