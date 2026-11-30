@@ -5,6 +5,17 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **No node room for swaps that never come**: with `refine: false` a GPU tree is final, so the node buffer no longer
+  grows by an extra eighth for tinybvh's swaps when GPU trees make it grow.
+- **`SceneTrees.topLevelCounters`**: the GPU top level's counters (shapes built, quality checks and rebuilds, last
+  build and snapshot times, refits, refit repairs) and its latest relative SAH cost; null on the CPU top level.
+- **A failed placement no longer stalls the frame**: an update whose placement passes a device limit (or that reports a
+  failed tinybvh build) still writes CPU poses, refits deforming meshes, calls `onTrianglesWritten` and brings the top
+  level up to date (moves, removed meshes) on the trees that are placed, then throws. Before, it threw first, so every
+  later update skipped all of that while the trees stayed queued.
+- **A reshaped mesh's box reaches shape builds at once**: after `replaceMesh`, top-level shapes take the union of the
+  old tree's box and the new geometry's until the new tree is placed.
+
 - **The caller's own instance table** ([#10](https://github.com/pmndrs/bvh/issues/10)): `instanceSource` on
   `SceneTrees` and `GpuTopLevel` lets the GPU top level's gather read an app's own GPU instance table (an engine's
   scene copy) through two WGSL functions the app gives, with its bindings in groups 1 and up, instead of the table

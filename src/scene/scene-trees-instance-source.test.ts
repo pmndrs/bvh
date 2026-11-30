@@ -263,7 +263,7 @@ describe('SceneTrees with an instance source', () => {
         frameSourced();
         expect(sourced.topLevelInstanceCount).toBe(1);
         host.write(1, { meshSlot: 1, instanceIndex: 1, objectToWorld: IDENTITY });
-        // A failed tinybvh build makes the next update throw before it records anything.
+        // A failed tinybvh build makes the next update throw (at its end, after the rest of it has run).
         (sourced as unknown as { buildFailure: Error | null }).buildFailure = new Error('a build failed');
         expect(() => frameSourced({ instanceSetChanged: true })).toThrow(/a build failed/);
         frameSourced();

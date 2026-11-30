@@ -59,6 +59,9 @@ trees.replaceMesh(cabinet, openCabinet);
   that places it. Its builds start at the next update, as a new mesh's do (GPU first, then tinybvh's).
 - **The top level keeps its shape.** Only the mesh's range and its mesh-table entry change. `whenBuilt` and `building`
   wait for the new tree, as for a new mesh.
+- **Top-level shapes built meanwhile** (an instance added, a quality check) take the union of the old tree's box and the
+  new geometry's: it covers the tree rays see now, and is not too small for the new one when it lands, before the next
+  shape. The refit's own box stays the placed tree's; placing the new tree makes both its box.
 - **Events** are those of any placement. `onBuild` reports the new geometry's builds. `onTree` reports its first tree
   with `reshaped: true`, and `replaced` names the old geometry's tree. `onTrianglesWritten` names its records.
 - **Late trees of the old geometry are dropped.** Its tinybvh build is cancelled, and its GPU tree is dropped when it
