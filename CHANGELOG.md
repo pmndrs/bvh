@@ -5,6 +5,21 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **The caller's own instance table** ([#10](https://github.com/pmndrs/bvh/issues/10)): `instanceSource` on
+  `SceneTrees` and `GpuTopLevel` lets the GPU top level's gather read an app's own GPU instance table (an engine's
+  scene copy) through two WGSL functions the app gives, with its bindings in groups 1 and up, instead of the table
+  `addInstance` and `setTransform` fill. A moved instance is then written once, by the app, with no packing or
+  inversion on the CPU; `update(encoder, { instancesChanged, instanceSetChanged })` says what changed, and the CPU
+  sees the instances only through the source's `snapshot()`, when a top-level shape is built or checked. Without
+  `subgroups` the CPU top level rebuilds from a snapshot at each update that reports a change. The default is
+  unchanged: the gather reads the table the class keeps, through the same two functions, and still copies the
+  world-to-object rows into the records as integers.
+- **Mesh handles of your own**: `addMesh(geometry, { handle })` takes a handle the caller chooses (refused when in
+  use), so an app's instance table can name its own mesh slots.
+- **Mesh boxes before trees**: top-level shapes built before a mesh's tree is placed use the box of the geometry given
+  to `addMesh` (a deforming mesh's deform box), not an empty one at the origin.
+- **Per-pass timestamps**: `update(encoder, { topLevelTimestampWrites, meshRefitTimestampWrites })` times the top
+  level's refit pass and the deforming meshes' refit pass alone; `update` returns which it recorded.
 - **New geometry for a mesh** ([#9](https://github.com/pmndrs/bvh/issues/9)): `SceneTrees.replaceMesh(mesh, geometry,
   options)` reshapes an existing mesh in place, as ddgi re-uploads a mesh slot. Its instances stay; rays see its current
   tree until the new geometry's first tree is placed (`onTree` with `reshaped: true`), and the top level keeps its

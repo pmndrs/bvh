@@ -135,6 +135,9 @@ Two numbers, both from timestamp queries (the device needs `timestamp-query`):
   own.
 - **The GPU builds.** With `timestamps: true`, each H-PLOC batch's pass is timed, and `counts.gpuBuildTimestampMs`
   sums them (null until one is timed). `counts.gpuBuildMs` stays the wall time from each batch's submit to its stats.
+- **One pass of an update.** `topLevelTimestampWrites` times the GPU top level's gather-and-refit pass alone, and
+  `meshRefitTimestampWrites` the deforming meshes' refit pass. Each is written only when the update records that
+  pass, which `update` returns (`{ topLevelPass, meshRefitPass }`): not on an update where nothing moved.
 
 {/* snippet: timing */}
 ```ts
@@ -247,6 +250,7 @@ const trees = await SceneTrees.create(device, {
 | `holdRefinements` | `false` | tinybvh trees wait until `releaseRefinements()`, for tools that check a scene mid-swap. |
 | `gpuMaxDepth` | `GPU_TREE_MAX_DEPTH` (47) | Deeper trees are refused, keeping every tree within the walk's stack. |
 | `topLevel` | `'auto'` | The GPU top level with subgroups, the CPU one without. `'cpu'`: always the CPU one. |
+| `instanceSource` | none | The top level reads [your own instance table](#your-own-instance-table) on the GPU instead of the one `addInstance` fills. |
 | `triangleLeaves`, `positionLayout`, `nodeFormat`, `weld` | records, `vec4`, `'quantized'`, `true` | [Layout variants](/concepts/gpu-layout#variants). Compile your walk from `trees.nodeFormat` (or leave the walk's default, also quantized). |
 | `diagnostics` | `false` | Read the top level's refit stats back. |
 | `timestamps` | `false` | Time each GPU build batch with timestamp queries (`counts.gpuBuildTimestampMs`; see [GPU time](#gpu-time)). |
@@ -269,6 +273,78 @@ have the walk bind that buffer instead, with `positionsBuffer`, and the copy is 
 
 `trees.buffers.positions` is then your buffer, and `memory.positions` is 0. A three.js app can't use it today: three
 keeps each attribute in a buffer of its own, without storage usage.
+
+## Your own instance table
+
+`SceneTrees` keeps an instance table of its own on the GPU, filled from `addInstance` and `setTransform`: each moved
+instance is packed and inverted on the CPU and uploaded. An app that already keeps every instance's transform on the
+GPU (an engine's scene copy, which its shading reads anyway) can have the top level read that table instead, with
+`instanceSource`, and a moved instance is then written once, by the app:
+
+- **The gather reads your table.** Your WGSL declares your bindings, in groups 1 and up (group 0 is the gather's), and
+  two functions the gather calls with an instance slot. `bvhGatherSourceInstance(slot)` gives the instance's mesh
+  handle, its `hit.instance`, its record flags (`INSTANCE_FLAG` bits 0-3 with `mirrored` set for a negative
+  determinant; the mask in bits 8-15, `BVH_GATHER_MASK_ALL` for every ray; `materialCode` in bits 16-31) and whether it
+  is alive. `bvhGatherSourceTransform(slot)` gives the object-to-world rows (`vec4f`: `xyz` the linear part's row, `w`
+  the translation) and the world-to-object rows as the bits of the record (`vec4u`, the `f32` rows' bits), which the
+  gather copies into the record as they are, never through a float register. Rays see an instance that is alive, has
+  both `BVH_GATHER_FLAG_TRACED` bits and whose mesh has a tree. The pipeline's layout is explicit, so the bind groups
+  you already use for that table fit.
+- **You say what changed.** `update(encoder, { instancesChanged, instanceSetChanged })`: moves, hides and other changes
+  refit the top level on the GPU; instances coming or going build a new shape. `addInstance`, `setTransform`,
+  `setInstance` and `removeInstance` throw.
+- **The CPU sees your instances only through `snapshot()`**: when a top-level shape is built, and when its quality is
+  checked (at most every 250 ms while instances move). Never per frame for moves. It can be called between frames: a
+  build asked for while another one runs is sent when that one ends. If it throws, no shape is built; the failure is
+  reported through `warn`, thrown from the next `update`, and the build is asked for again at the next update that
+  reports a change.
+- **Without `subgroups`** (or with `topLevel: 'cpu'`) there is no gather: the CPU top level calls `snapshot()` and is
+  rebuilt on the calling thread at every update that reports a change, as it is for `setTransform` without a source.
+  Your WGSL isn't used there.
+- **Meshes.** Your instances name mesh handles. Choose them yourself with `addMesh(geometry, { handle })`, so your
+  table and snapshot hold your own mesh slots with no mapping (a handle in use is refused; a removed mesh's handle is
+  free again). Choose every handle or none: without one, `addMesh` takes the lowest free. Until a mesh's tree is in,
+  top-level shapes use the box of the geometry given to `addMesh` (a deforming mesh's deform box). The scene can't see
+  which meshes your instances use, so it counts
+  every mesh as used: `whenBuilt` waits for each one's first tree, and every placed tree counts in the trace-stack
+  check. `removeMesh` doesn't refuse a mesh your table still names (those instances get empty boxes, so rays skip
+  them), and a later `addMesh` may reuse the handle.
+- Static instances don't merge: `mergeStaticInstances` is false, and `true` throws.
+
+{/* snippet: instance-source */}
+```ts
+import type { GpuTopLevelInstanceSnapshot, GpuTopLevelInstanceSource } from '@pmndrs/bvh';
+
+// Your instance table, as your own shaders read it, bound in group 1 (group 0 is the gather's).
+const source: GpuTopLevelInstanceSource = {
+    wgsl: /* wgsl */ `
+        struct MyInstance { objectToWorld: array<vec4f, 3>, worldToObject: array<vec4u, 3>, ids: vec4u } // worldToObject: the f32 rows' bits
+        @group(1) @binding(0) var<storage, read> myInstances: array<MyInstance>;
+
+        fn bvhGatherSourceInstance(slot: u32) -> BvhGatherInstance {
+            let ids = myInstances[slot].ids; // mesh handle, hit.instance, record flags, alive
+            return BvhGatherInstance(ids.x, ids.y, ids.z, ids.w != 0u);
+        }
+        fn bvhGatherSourceTransform(slot: u32) -> BvhGatherTransform {
+            let m = myInstances[slot];
+            return BvhGatherTransform(m.objectToWorld[0], m.objectToWorld[1], m.objectToWorld[2], m.worldToObject[0], m.worldToObject[1], m.worldToObject[2]);
+        }`,
+    bindGroupLayouts: [myInstancesLayout],
+    bindGroups: () => [myInstancesGroup], // asked for at each refit: the same group while your buffer stays
+    snapshot: snapshotMyInstances, // only when a top-level shape is built or checked, never per move
+};
+const trees = await SceneTrees.create(device, { instanceSource: source });
+
+// Each frame: you wrote your table yourself; say what changed.
+const encoder = device.createCommandEncoder();
+trees.update(encoder, { instancesChanged: true, instanceSetChanged: false });
+device.queue.submit([encoder.finish()]);
+```
+
+`snapshot()` returns flat arrays, one entry per instance: `slots` (what the WGSL is called with), `meshSlots`,
+`objectToWorld` (16 numbers each, column-major, best in doubles), `flags` (as the WGSL gives them) and
+`instanceIndices`. The top level inverts each transform in doubles for its own table; a table that inverts in `f32` on
+the GPU gives records a few ulps off those, which rays don't notice.
 
 ## What it holds
 

@@ -8,7 +8,8 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { createFakeGpu, type FakeBuffer } from '../../tests/support/fake-gpu.ts';
-import { gatherStandIn } from '../../tests/support/top-level-gather.ts';
+import { HOST_INSTANCE_SOURCE_STAND_IN, HOST_INSTANCE_SOURCE_WGSL, HostInstanceTable } from '../../tests/support/host-instance-table.ts';
+import { gatherSourceStandIn, gatherStandIn } from '../../tests/support/top-level-gather.ts';
 import { INSTANCE_FLAG, INSTANCE_MASK_SHIFT, MATERIAL_SHIFT, INSTANCE_RECORD_WORDS, INSTANCE_WORD, TOP_HEADER_WORD, TOP_LEVEL_HEADER_WORDS } from '../gpu-layout.ts';
 import { createRandom, randomAffine } from './oracle-fixtures.ts';
 import { MERGED_INSTANCE_INDEX } from './static-merge.ts';
@@ -19,6 +20,8 @@ import {
     TOP_LEVEL_INSTANCE_ENTRY_WORD,
     TOP_LEVEL_INSTANCE_ENTRY_WORDS,
     topLevelGatherWgsl,
+    topLevelInputFromSnapshot,
+    type GpuTopLevelInstance,
 } from './top-level-gpu.ts';
 
 const BOUNDS = [-1, -0.5, -0.25, 1, 0.5, 0.25];
@@ -195,6 +198,26 @@ describe('the GPU top level', () => {
         expect(gpu.buffers.filter((buffer) => buffer.label.includes('top level')).every((buffer) => buffer.destroyed)).toBe(true);
     });
 
+    it('compiles the table it keeps by default, and an instance source in its place', () => {
+        const own = topLevelGatherWgsl();
+        expect(own).toContain('@group(0) @binding(5) var<storage, read> bvhGatherInstances');
+        expect(own).not.toContain('@group(1)');
+        const sourced = topLevelGatherWgsl(HOST_INSTANCE_SOURCE_WGSL);
+        expect(sourced).not.toContain('bvhGatherInstances');
+        expect(sourced).toContain(HOST_INSTANCE_SOURCE_WGSL);
+        // One kernel either way: only the instance reads differ.
+        const kernel = (wgsl: string) => wgsl.slice(wgsl.indexOf('@compute'));
+        expect(kernel(sourced)).toBe(kernel(own));
+        // The record's world-to-object rows go from the table to the record as integers, as before the source existed:
+        // never through a float register (a bitcast to f32 and back may flush subnormals).
+        expect(own).not.toMatch(/bitcast<vec4u>\(transform|bitcast<vec4f>\(bvhGatherInstances\[entryBase \+ [345]u\]\)/);
+        expect(own).toContain('worldToObject0: vec4u');
+        for (let row = 0; row < 3; row++) {
+            expect(own).toContain(`bvhGatherInstances[entryBase + ${row + 3}u],`);
+            expect(own).toContain(`bvhGatherTopLevel[recordBase${row === 0 ? '' : ` + ${row}u`}] = transform.worldToObject${row};`);
+        }
+    });
+
     it('refuses a device without subgroups and a scene too deep for the trace stack', async () => {
         expect(() => new GpuTopLevel(createFakeGpu().device)).toThrow(/subgroups/);
         const { top, frame } = setUp();
@@ -214,3 +237,237 @@ describe('the GPU top level', () => {
         top.dispose();
     });
 });
+
+/**
+ * pmndrs/bvh#10: the caller's own GPU table as the instance source. The same
+ * instances go into a top level that keeps its own table and into a host
+ * table read through the source's WGSL (its CPU stand-in here); the two must
+ * give the same shape, records and boxes, word for word, and the sourced one
+ * must never write an instance entry or take a snapshot for a move.
+ */
+describe('the GPU top level with an instance source', () => {
+    const MESHES = 3;
+    const SLOTS = 48;
+
+    function instanceAt(random: () => number, slot: number): GpuTopLevelInstance {
+        return {
+            meshSlot: slot % MESHES,
+            instanceIndex: 500 + slot,
+            // Slot 7 is singular: in the shape, never traced.
+            objectToWorld: slot === 7 ? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 1] : randomAffine(random, { extent: 30, mirror: slot % 4 === 1 }),
+            visible: slot % 9 !== 2,
+            contributesToGi: slot % 10 !== 3,
+            mask: slot % 3 === 0 ? undefined : 1 + (slot % 7),
+            material: slot % 5 === 0 ? undefined : slot * 11,
+        };
+    }
+
+    async function pair() {
+        // No quality checks in these frames, for either: the checks are timed (and would take snapshots too, by design).
+        const ownGpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhTopLevelGather: gatherStandIn } });
+        const ownTop = new GpuTopLevel(ownGpu.device, { buildIn: 'main', qualityCheckIntervalMs: Infinity });
+        const own = {
+            top: ownTop,
+            frame: () => {
+                const encoder = ownGpu.createEncoder();
+                ownTop.update(encoder, { deepestMesh: 1 });
+                ownGpu.submit(encoder);
+            },
+        };
+        const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhTopLevelGather: gatherSourceStandIn(HOST_INSTANCE_SOURCE_STAND_IN) } });
+        const host = new HostInstanceTable(gpu.device, 64);
+        const source = host.source();
+        const snapshot = vi.spyOn(source, 'snapshot');
+        const bindGroups = vi.spyOn(source, 'bindGroups');
+        const top = new GpuTopLevel(gpu.device, { buildIn: 'main', instanceSource: source, qualityCheckIntervalMs: Infinity });
+        const sourced = { gpu, top, host, snapshot, bindGroups };
+        await Promise.all([own.top.prepare(), top.prepare()]);
+        const bounds = [BOUNDS, [-0.3, -2, -0.1, 0.4, 1, 0.5], [0, 0, 0, 2, 2, 2]];
+        for (let mesh = 0; mesh < MESHES; mesh++) {
+            const tree = { nodeOffset: 100 * mesh, triangleOffset: 200 * mesh, bounds: bounds[mesh] };
+            own.top.setMeshTree(mesh, tree);
+            top.setMeshTree(mesh, tree);
+        }
+        return { own, sourced };
+    }
+
+    /** Both top levels' buffer (header, records, nodes) and refit input boxes, word for word. */
+    function expectSame(own: GpuTopLevel, sourced: GpuTopLevel) {
+        const bytes = (top: GpuTopLevel, field: 'topLevelBuffer' | 'primitiveBoxes') => Array.from(new Uint32Array(((top as unknown as Record<string, FakeBuffer>)[field]).bytes.buffer));
+        expect(sourced.instanceCount).toBe(own.instanceCount);
+        // Header, records and the shape's nodes (the fake GPU runs no refit, so they are as built).
+        expect(bytes(sourced, 'topLevelBuffer')).toEqual(bytes(own, 'topLevelBuffer'));
+        expect(bytes(sourced, 'primitiveBoxes').slice(0, own.instanceCount * 8)).toEqual(bytes(own, 'primitiveBoxes').slice(0, own.instanceCount * 8));
+        // Some records are traced, and their boxes written.
+        expect(bytes(own, 'primitiveBoxes').slice(0, own.instanceCount * 8).some((word) => word !== 0)).toBe(true);
+    }
+
+    it('gives the shape, records and boxes of the table it keeps, for the same instances, through moves, hides and removals', async () => {
+        const { own, sourced } = await pair();
+        const random = createRandom(31);
+        const frameSourced = (changes: { instancesChanged?: boolean; instanceSetChanged?: boolean } = {}) => {
+            const encoder = sourced.gpu.createEncoder();
+            sourced.top.update(encoder, { deepestMesh: 1, ...changes });
+            sourced.gpu.submit(encoder);
+            return encoder as unknown as { commands: { dispatch?: { entryPoint: string } }[] };
+        };
+        const instances = new Map<number, GpuTopLevelInstance>();
+        for (let slot = 0; slot < SLOTS; slot++) {
+            const instance = instanceAt(random, slot);
+            instances.set(slot, instance);
+            own.top.setInstance(slot, instance);
+            sourced.host.write(slot, instance);
+        }
+        own.frame();
+        frameSourced({ instanceSetChanged: true });
+        expect(sourced.top.building).toBe(true);
+        await Promise.all([own.top.whenIdle(), sourced.top.whenIdle()]);
+        own.frame();
+        frameSourced();
+        // The shape was built from one snapshot; the refit pass bound the host's group.
+        expect(sourced.snapshot).toHaveBeenCalledTimes(1);
+        expect(sourced.bindGroups).toHaveBeenCalled();
+        expect(sourced.top.instanceCount).toBe(SLOTS);
+        expectSame(own.top, sourced.top);
+        // The sourced one holds no table of its own.
+        expect(sourced.gpu.buffers.some((buffer) => buffer.label.includes('top level instances'))).toBe(false);
+
+        // Moves and hides: the host writes its own table once per instance; no entry is written here, no snapshot taken.
+        const writes = vi.spyOn(sourced.gpu.device.queue, 'writeBuffer');
+        for (let round = 0; round < 3; round++) {
+            for (let slot = round; slot < SLOTS; slot += 3) {
+                const moved = { ...instances.get(slot)!, objectToWorld: slot === 7 ? instances.get(slot)!.objectToWorld : randomAffine(random, { extent: 30, mirror: slot % 2 === 0 }), visible: slot % 6 !== round };
+                instances.set(slot, moved);
+                own.top.setInstance(slot, moved);
+                sourced.host.write(slot, moved);
+            }
+            writes.mockClear();
+            own.frame();
+            expect(gathers(frameSourced({ instancesChanged: true }))).toBe(1);
+            expect(writes.mock.calls.filter(([buffer]) => (buffer as unknown as FakeBuffer).label.includes('top level'))).toEqual([]);
+            expectSame(own.top, sourced.top);
+        }
+        writes.mockRestore();
+        expect(sourced.snapshot).toHaveBeenCalledTimes(1);
+        expect(sourced.top.counters.shapesBuilt).toBe(1);
+        // Nothing reported: no pass.
+        expect(gathers(frameSourced())).toBe(0);
+
+        // A released mesh tree: empty records at once, from the mesh table alone.
+        own.top.setMeshTree(1, null);
+        sourced.top.setMeshTree(1, null);
+        own.frame();
+        expect(gathers(frameSourced())).toBe(1);
+        expectSame(own.top, sourced.top);
+
+        // Removals: a new shape from a second snapshot.
+        for (let slot = 4; slot < SLOTS; slot += 5) {
+            instances.delete(slot);
+            own.top.setInstance(slot, null);
+            sourced.host.write(slot, null);
+        }
+        own.frame();
+        frameSourced({ instanceSetChanged: true });
+        await Promise.all([own.top.whenIdle(), sourced.top.whenIdle()]);
+        own.frame();
+        frameSourced();
+        expect(sourced.snapshot).toHaveBeenCalledTimes(2);
+        expect(sourced.top.instanceCount).toBe(instances.size);
+        expectSame(own.top, sourced.top);
+
+        // Its instances are the caller's: the table's calls refuse.
+        expect(() => sourced.top.setInstance(0, instances.get(0)!)).toThrow(/instanceSource/);
+        expect(() => sourced.top.setTransform(0, translation(1))).toThrow(/instanceSource/);
+        own.top.dispose();
+        sourced.top.dispose();
+    });
+
+    it('a snapshot that throws: reported once, thrown from the next update, waiters resolve, and the build is asked for again with the next change', async () => {
+        const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhTopLevelGather: gatherSourceStandIn(HOST_INSTANCE_SOURCE_STAND_IN) } });
+        const host = new HostInstanceTable(gpu.device, 8);
+        const source = host.source();
+        let broken = false;
+        const snapshot = vi.spyOn(source, 'snapshot').mockImplementation(() => {
+            if (broken) throw new Error('the host is mid-upload');
+            return host.snapshot();
+        });
+        const warnings: string[] = [];
+        const top = new GpuTopLevel(gpu.device, { buildIn: 'main', instanceSource: source, qualityCheckIntervalMs: Infinity, warn: (message) => warnings.push(message) });
+        await top.prepare();
+        top.setMeshTree(0, { nodeOffset: 0, triangleOffset: 0, bounds: BOUNDS });
+        const frame = (changes: { instancesChanged?: boolean; instanceSetChanged?: boolean } = {}) => {
+            const encoder = gpu.createEncoder();
+            try {
+                top.update(encoder, { deepestMesh: 1, ...changes });
+            } finally {
+                gpu.submit(encoder);
+            }
+        };
+        const idle = () => Promise.race([top.whenIdle().then(() => 'idle'), new Promise((resolve) => setTimeout(() => resolve('hung'), 2000))]);
+        for (let slot = 0; slot < 3; slot++) host.write(slot, { meshSlot: 0, instanceIndex: slot, objectToWorld: translation(slot * 3) });
+        frame({ instanceSetChanged: true });
+        await top.whenIdle();
+        frame();
+        expect(top.instanceCount).toBe(3);
+
+        // A build asked for while one is in flight is sent when that one finishes, between frames: its snapshot throws there.
+        host.write(3, { meshSlot: 0, instanceIndex: 3, objectToWorld: translation(9) });
+        frame({ instanceSetChanged: true });
+        host.write(4, { meshSlot: 0, instanceIndex: 4, objectToWorld: translation(12) });
+        broken = true;
+        frame({ instanceSetChanged: true });
+        expect(await idle()).toBe('idle');
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toMatch(/snapshot failed.*mid-upload/);
+        // The next update throws it (after recording the frame), once.
+        expect(() => frame()).toThrow(/snapshot failed.*mid-upload/);
+        expect(() => frame()).not.toThrow();
+        expect(top.instanceCount).toBe(4);
+        // In an update too: thrown at its end, reported once (the warning stays until a snapshot succeeds), and waiters resolve.
+        expect(() => frame({ instancesChanged: true })).toThrow(/snapshot failed/);
+        expect(warnings).toHaveLength(1);
+        expect(await idle()).toBe('idle');
+
+        // Nothing reported: nothing asked. The next reported change, a move, asks for the build again.
+        broken = false;
+        const calls = snapshot.mock.calls.length;
+        frame();
+        expect(snapshot).toHaveBeenCalledTimes(calls);
+        frame({ instancesChanged: true });
+        expect(snapshot).toHaveBeenCalledTimes(calls + 1);
+        await top.whenIdle();
+        frame();
+        expect(top.instanceCount).toBe(5);
+        top.dispose();
+    });
+
+    it('checks the snapshot it is given, and the bind groups against the layouts', async () => {
+        const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhTopLevelGather: gatherSourceStandIn(HOST_INSTANCE_SOURCE_STAND_IN) } });
+        const host = new HostInstanceTable(gpu.device, 4);
+        host.write(0, { meshSlot: 0, instanceIndex: 0, objectToWorld: translation(0) });
+        host.write(1, { meshSlot: 0, instanceIndex: 1, objectToWorld: translation(2) });
+        const good = host.snapshot();
+        expect(() => topLevelInputFromSnapshot({ ...good, flags: good.flags.subarray(1) }, () => {})).toThrow(/1 flags/);
+        expect(() => topLevelInputFromSnapshot({ ...good, objectToWorld: good.objectToWorld.subarray(16) }, () => {})).toThrow(/objectToWorld/);
+        expect(() => topLevelInputFromSnapshot({ ...good, slots: Uint32Array.of(3, 3) }, () => {})).toThrow(/more than once/);
+        // The input is a copy: its buffers move into the worker, the caller's arrays stay.
+        const input = topLevelInputFromSnapshot(good, () => {});
+        expect(input.slots.buffer).not.toBe(good.slots.buffer);
+        expect(input.objectToWorld.buffer).not.toBe(good.objectToWorld.buffer);
+
+        const top = new GpuTopLevel(gpu.device, { buildIn: 'main', instanceSource: { ...host.source(), bindGroups: () => [] } });
+        await top.prepare();
+        top.setMeshTree(0, { nodeOffset: 0, triangleOffset: 0, bounds: BOUNDS });
+        const frame = () => {
+            const encoder = gpu.createEncoder();
+            top.update(encoder, { deepestMesh: 1, instanceSetChanged: true });
+            gpu.submit(encoder);
+        };
+        frame();
+        await top.whenIdle();
+        expect(frame).toThrow(/0 bind groups for its 1 layouts/);
+        top.dispose();
+    });
+});
+
+const gathers = (encoder: { commands: { dispatch?: { entryPoint: string } }[] }) => encoder.commands.filter((command) => command.dispatch?.entryPoint === 'bvhTopLevelGather').length;

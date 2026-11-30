@@ -32,6 +32,9 @@ trees.removeMesh(lampMesh); // a mesh no instance uses; its build is cancelled o
 
 Without `subgroups`, the top level is the CPU one, rebuilt on the calling thread when something changed.
 
+An app that keeps its instances in a GPU table of its own can let the top level read it instead: moves then cost no
+CPU work here, and each update says what changed ([Your own instance table](/scenes/scene-trees#your-own-instance-table)).
+
 ## Merged instances can't change
 
 An instance merged by `mergeStaticInstances` is baked into a world-space mesh. Moving, hiding, re-masking or removing
