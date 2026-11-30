@@ -46,7 +46,7 @@ async function setUp(options: Partial<SceneTreesOptions> = {}) {
     );
     const gpu: FakeGpu = createFakeGpu({}, { kernels });
     const hploc = new FakeHploc(gpu.device);
-    const scene = await SceneTrees.create(gpu.device, { ...options, firstTreeBuilder: new GpuFirstTrees(gpu.device, { hploc, triangleLeaves: options.triangleLeaves }) });
+    const scene = await SceneTrees.create(gpu.device, { refine: true, ...options, firstTreeBuilder: new GpuFirstTrees(gpu.device, { hploc, triangleLeaves: options.triangleLeaves }) });
     const frame = () => {
         const encoder = gpu.createEncoder();
         scene.update(encoder);

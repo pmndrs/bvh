@@ -47,7 +47,7 @@ const randomDirection = (): Vec3 => {
 // ---- The scene: meshes, and instances that orbit the centre.
 
 const log = new SceneTreesLog();
-const trees = await SceneTrees.create(device, { label: 'instances', onTree: log.onTree });
+const trees = await SceneTrees.create(device, { label: 'instances', refine: true, onTree: log.onTree });
 
 interface MeshEntry {
     readonly handle: number;

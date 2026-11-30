@@ -56,6 +56,7 @@ async function setUp(options: Partial<SceneTreesOptions> = {}) {
         gpuMaxBatchBytes: Infinity,
         topLevel: 'cpu',
         mergeStaticInstances: false,
+        refine: true,
         ...options,
         firstTreeBuilder: new GpuFirstTrees(gpu.device, { hploc, triangleLeaves: options.triangleLeaves }),
         onTree: (event) => trees.push(event),
@@ -388,7 +389,7 @@ describe('SceneTrees.replaceMesh', () => {
         };
         const placedTrees: SceneTreeEvent[] = [];
         const builds: SceneBuildEvent[] = [];
-        const scene = await SceneTrees.create(gpu.device, { firstTreeBuilder: builder, topLevel: 'cpu', workers: { worker: 'never' }, nodeFormat: 'f32', onTree: (event) => placedTrees.push(event), onBuild: (event) => builds.push(event) });
+        const scene = await SceneTrees.create(gpu.device, { refine: true, firstTreeBuilder: builder, topLevel: 'cpu', workers: { worker: 'never' }, nodeFormat: 'f32', onTree: (event) => placedTrees.push(event), onBuild: (event) => builds.push(event) });
         const frame = () => {
             const encoder = gpu.createEncoder();
             scene.update(encoder);
