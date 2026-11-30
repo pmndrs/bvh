@@ -231,7 +231,7 @@ export async function placeOwnTree(device: GPUDevice, crate: MeshGeometry, crate
 
 export async function gpuOnly(device: GPUDevice): Promise<SceneTrees> {
     // #region gpu-only
-    // GPU trees only: tinybvh builds just the meshes the GPU refuses (and every mesh without subgroups).
+    // GPU trees only (the default, spelled out): tinybvh builds just the meshes the GPU refuses (and every mesh without subgroups).
     const trees = await SceneTrees.create(device, { refine: false });
     // #endregion
     return trees;

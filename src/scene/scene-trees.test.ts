@@ -128,7 +128,7 @@ async function setUp(options: Partial<SceneTreesOptions> & { stand?: boolean } =
     const gpu: FakeGpu = createFakeGpu({}, { kernels: { bvhMergedIdentity: mergedIdentityStandIn, bvhMergedIdentityIndexed: mergedIdentityIndexedStandIn, bvhqQuantize: quantizeStandIn } });
     const stand = options.stand === false ? null : new StandInGpuBuilder(gpu.device, options.triangleLeaves);
     const events: SceneTreeEvent[] = [];
-    const scene = await SceneTrees.create(gpu.device, { ...options, firstTreeBuilder: stand ?? undefined, onTree: (event) => events.push(event) });
+    const scene = await SceneTrees.create(gpu.device, { refine: true, ...options, firstTreeBuilder: stand ?? undefined, onTree: (event) => events.push(event) });
     const frame = () => {
         const encoder = gpu.createEncoder();
         scene.update(encoder);
@@ -430,7 +430,7 @@ describe('SceneTrees', () => {
     it('deforming meshes: refit from each pose (with subgroups), never merged, the deform box in the top level; poses skipped without subgroups', async () => {
         const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhMergedIdentity: mergedIdentityStandIn } });
         const stand = new StandInGpuBuilder(gpu.device);
-        const scene = await SceneTrees.create(gpu.device, { firstTreeBuilder: stand, topLevel: 'cpu', mergeStaticInstances: true });
+        const scene = await SceneTrees.create(gpu.device, { refine: true, firstTreeBuilder: stand, topLevel: 'cpu', mergeStaticInstances: true });
         const passes: string[] = [];
         const frame = () => {
             const encoder = gpu.createEncoder();
@@ -475,7 +475,8 @@ describe('SceneTrees', () => {
         // The CPU top level here (the fake GPU runs no kernels); the GPU top level is checked on the three-skinned page.
         for (const topLevel of ['cpu'] as const) {
             const builder = new StandInGpuBuilder(gpu.device);
-            const bounded = await SceneTrees.create(gpu.device, { firstTreeBuilder: builder, topLevel });
+            // refine: true: the fake GPU runs no refit kernel, so the rays here need tinybvh's CPU-written tree.
+            const bounded = await SceneTrees.create(gpu.device, { refine: true, firstTreeBuilder: builder, topLevel });
             const sheet = bounded.addMesh(tessellatedQuad(4, 1), { deforming: { bounds: box } });
             bounded.addInstance({ mesh: sheet, objectToWorld: identity });
             const tick = () => {
@@ -768,7 +769,7 @@ const SMALL_CAP = 4 * 1024;
 async function setUpCapped(options: Partial<SceneTreesOptions> = {}) {
     const gpu: FakeGpu = createFakeGpu({}, { kernels: { bvhMergedIdentity: mergedIdentityStandIn, bvhMergedIdentityIndexed: mergedIdentityIndexedStandIn, bvhqQuantize: quantizeStandIn } });
     const hploc = new FakeHploc(gpu.device);
-    const scene = await SceneTrees.create(gpu.device, { gpuMaxBatchBytes: SMALL_CAP, ...options, firstTreeBuilder: new GpuFirstTrees(gpu.device, { hploc, triangleLeaves: options.triangleLeaves }) });
+    const scene = await SceneTrees.create(gpu.device, { refine: true, gpuMaxBatchBytes: SMALL_CAP, ...options, firstTreeBuilder: new GpuFirstTrees(gpu.device, { hploc, triangleLeaves: options.triangleLeaves }) });
     const frame = () => {
         const encoder = gpu.createEncoder();
         scene.update(encoder);
@@ -1618,29 +1619,36 @@ describe('SceneTrees.setPoseCpu', () => {
         });
     }
 
-    it('a GPU tree placed without its layout (a failed readback) warns once, and the pose waits for the next tree that has one', async () => {
-        const warnings: string[] = [];
-        const { scene, stand, frame } = await setUp({ holdRefinements: true, warn: (message) => warnings.push(message) });
-        stand!.failLayouts = true;
-        const geometry = tessellatedQuad(4, 1);
-        const cloth = scene.addMesh(geometry, { deforming: true });
-        scene.addInstance({ mesh: cloth, objectToWorld: identity });
-        scene.setPoseCpu(cloth, posed(geometry));
-        frame();
-        await stand!.finishBatch();
-        frame();
-        frame();
-        expect(scene.meshStatus(cloth).builtBy).toBe('gpu');
-        expect(scene.deformingCounts.cpuPoses).toBe(0);
-        expect(warnings.filter((message) => message.includes('no layout'))).toHaveLength(1);
-        await scene.whenRefined();
-        scene.releaseRefinements();
-        frame();
-        expect(scene.meshStatus(cloth).builtBy).toBe('tinybvh');
-        expect(scene.deformingCounts.cpuPoses).toBe(1);
-        expect(createCpuTracer(readScene(scene)).closest(down(5.1, 0.2))?.t).toBeCloseTo(2, 0);
-        scene.dispose();
-    });
+    // pmndrs/bvh#8: such a tree was placed, and with refine: false nothing ever gave the mesh a layout, so it never moved.
+    for (const refine of [false, true]) {
+        it(`a GPU tree without its layout (a failed readback) is refused for a deforming mesh, which falls back to tinybvh (refine: ${refine})`, async () => {
+            const warnings: string[] = [];
+            const { scene, stand, events, frame } = await setUp({ refine, warn: (message) => warnings.push(message) });
+            stand!.failLayouts = true;
+            const geometry = tessellatedQuad(4, 1);
+            const cloth = scene.addMesh(geometry, { deforming: true });
+            const rock = scene.addMesh(tessellatedQuad(2, 0));
+            scene.addInstance({ mesh: cloth, objectToWorld: identity });
+            scene.addInstance({ mesh: rock, objectToWorld: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -4, 0, 0, 1] });
+            scene.setPoseCpu(cloth, posed(geometry));
+            frame();
+            while (stand!.waiting > 0) await stand!.finishBatch();
+            await scene.whenRefined();
+            frame();
+            frame();
+            // The cloth's GPU tree was refused, with the reason; the rock's (no layout asked) stays unless tinybvh's swaps in.
+            expect(scene.counts.gpuTreesRefused).toBe(1);
+            expect(scene.meshStatus(cloth)).toMatchObject({ builtBy: 'tinybvh', fallbackReason: expect.stringContaining('without its layout') });
+            expect(scene.meshStatus(rock).builtBy).toBe(refine ? 'tinybvh' : 'gpu');
+            expect(events.find((event) => event.mesh === cloth)).toMatchObject({ builtBy: 'tinybvh', replaced: null, fallbackReason: expect.stringContaining('without its layout') });
+            expect(warnings.filter((message) => message.includes('without its layout'))).toHaveLength(1);
+            expect(warnings.filter((message) => message.includes('no layout'))).toHaveLength(0);
+            // tinybvh's tree has its layout: the pose given before any tree is written into it.
+            expect(scene.deformingCounts.cpuPoses).toBe(1);
+            expect(createCpuTracer(readScene(scene)).closest(down(5.1, 0.2))?.t).toBeCloseTo(2, 0);
+            scene.dispose();
+        });
+    }
 
     it("with subgroups: a CPU pose replaces the GPU one (no refit pass), and a GPU pose afterwards replaces it", async () => {
         const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhMergedIdentity: mergedIdentityStandIn } });

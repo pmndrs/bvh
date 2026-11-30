@@ -106,6 +106,8 @@ async function createRun(target: VanillaScene): Promise<Run> {
         trees = await SceneTrees.create(device, {
             label: 'fast-first',
             gpuFirstTrees: settings.gpuFirst,
+            // The swap is what this example shows: tinybvh builds every mesh too (the default keeps the GPU trees).
+            refine: true,
             holdRefinements: settings.hold,
             workers: pool,
             onTree: (event) => {

@@ -248,6 +248,14 @@ const BVH_BOX_EXIT_PADDING: f32 = 1.0000004;
 // tMax cost a visit, and the triangle test keeps [tMin, tMax] exact. A hit of the
 // walk's own narrows the boxes to its t unpadded (what lies there is only a tie).
 const BVH_RAY_TMAX_PADDING: f32 = 1.000244140625;
+
+// The lower side's twin (pmndrs/bvh#7): the box tests take the caller's tMin lowered by
+// 2^-12 of its magnitude (boxNearest = tMin - |tMin| * this), for the whole walk. A ray
+// traced again with tMin at a hit's t must find that hit, but a box around the triangle
+// can exit a few ulps times (the depth of its corners / t) before that t, past what
+// BVH_BOX_EXIT_PADDING covers. Only boxes the ray leaves within 0.025% before tMin cost a
+// visit, and the triangle test keeps [tMin, tMax] exact. tMin 0 stays 0.
+const BVH_RAY_TMIN_PADDING: f32 = 0.000244140625;
 `;
 
 /**
@@ -560,10 +568,10 @@ const EXACT_NODE_TEST_WGSL = `            var node: BvhNode;
             }
 
             // Only a tree with a single primitive has an empty child, and it is the right one.
-            let leftEntry = bvhBoxEntry(node.leftMin, node.leftMax, setup, ray.tMin, boxFarthest);
+            let leftEntry = bvhBoxEntry(node.leftMin, node.leftMax, setup, boxNearest, boxFarthest);
             var rightEntry = BVH_BOX_MISS;
             if (node.rightIndex != BVH_EMPTY_CHILD) {
-                rightEntry = bvhBoxEntry(node.rightMin, node.rightMax, setup, ray.tMin, boxFarthest);
+                rightEntry = bvhBoxEntry(node.rightMin, node.rightMax, setup, boxNearest, boxFarthest);
             }
 `;
 
@@ -580,15 +588,15 @@ const FOLDED_NODE_TEST_WGSL = `            var node: BvhNode;
             // Only a tree with a single primitive has an empty child, and it is the right one.
             if (insideInstance) {
                 node = bvhLoadMeshNodeFolded(instance.rootNodeOffset + index);
-                leftEntry = bvhFoldedEntry(node.leftMin, node.leftMax, ray.tMin, boxFarthest);
+                leftEntry = bvhFoldedEntry(node.leftMin, node.leftMax, boxNearest, boxFarthest);
                 if (node.rightIndex != BVH_EMPTY_CHILD) {
-                    rightEntry = bvhFoldedEntry(node.rightMin, node.rightMax, ray.tMin, boxFarthest);
+                    rightEntry = bvhFoldedEntry(node.rightMin, node.rightMax, boxNearest, boxFarthest);
                 }
             } else {
                 node = bvhLoadTopLevelNode(firstTopLevelNode, index);
-                leftEntry = bvhBoxEntry(node.leftMin, node.leftMax, setup, ray.tMin, boxFarthest);
+                leftEntry = bvhBoxEntry(node.leftMin, node.leftMax, setup, boxNearest, boxFarthest);
                 if (node.rightIndex != BVH_EMPTY_CHILD) {
-                    rightEntry = bvhBoxEntry(node.rightMin, node.rightMax, setup, ray.tMin, boxFarthest);
+                    rightEntry = bvhBoxEntry(node.rightMin, node.rightMax, setup, boxNearest, boxFarthest);
                 }
             }
 `;
@@ -697,7 +705,7 @@ function walkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrder: AnyHi
     // (WINDOWS-RUNBOOK section 14, DIVERGENCES K2): tinybvh's rule sends every tie left, and on rays from
     // outside a closed room that entered the wrong child of the root (compare/gpu, the furnished room: 4.4x).
     const leftFirst = closest
-        ? 'leftEntry < rightEntry || leftEntry == ray.tMin'
+        ? 'leftEntry < rightEntry || leftEntry == boxNearest'
         : anyHitOrder === 'near'
           ? 'leftEntry <= rightEntry'
           : anyHitOrder === 'larger'
@@ -724,9 +732,11 @@ function walkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrder: AnyHi
     // Closest-hit narrows the ray after every hit; any-hit never needs to.
     const farDeclaration = closest
         ? `var farthest = ray.tMax;   // hits beyond this are not interesting any more
-    var boxFarthest = ray.tMax * BVH_RAY_TMAX_PADDING;   // the box tests' farthest (BVH_RAY_TMAX_PADDING)`
+    var boxFarthest = ray.tMax * BVH_RAY_TMAX_PADDING;   // the box tests' farthest (BVH_RAY_TMAX_PADDING)
+    let boxNearest = ray.tMin - abs(ray.tMin) * BVH_RAY_TMIN_PADDING;   // the box tests' nearest (BVH_RAY_TMIN_PADDING)`
         : `let farthest = ray.tMax;
-    let boxFarthest = ray.tMax * BVH_RAY_TMAX_PADDING;   // the box tests' farthest (BVH_RAY_TMAX_PADDING)`;
+    let boxFarthest = ray.tMax * BVH_RAY_TMAX_PADDING;   // the box tests' farthest (BVH_RAY_TMAX_PADDING)
+    let boxNearest = ray.tMin - abs(ray.tMin) * BVH_RAY_TMIN_PADDING;   // the box tests' nearest (BVH_RAY_TMIN_PADDING)`;
     const onTriangleHit = closest
         ? `// The test ran in object space, where the winding is the one the mesh was
                     // authored with, so frontFacing is the authored side even for a mirrored

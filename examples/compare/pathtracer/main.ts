@@ -98,7 +98,7 @@ function paletteNode(slotOf: (index: number) => Mesh | undefined): BvhTslNode {
 // ---- Ours: SceneTrees and BvhTraceNodes.
 const oursLog = new SceneTreesLog();
 const buildStart = performance.now();
-const trees = await SceneTrees.create(device, { label: 'compare pathtracer', onTree: oursLog.onTree });
+const trees = await SceneTrees.create(device, { label: 'compare pathtracer', refine: true, onTree: oursLog.onTree });
 const sync = new SceneTreesObject3DSync(trees, world, { static: true, material: (mesh) => paletteSlot.get(mesh) ?? 0 });
 function updateOurs(target: SceneTrees, targetSync: SceneTreesObject3DSync): void {
     targetSync.update();

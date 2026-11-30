@@ -5,6 +5,18 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **GPU trees stay by default** ([#8](https://github.com/pmndrs/bvh/issues/8)): `SceneTrees`' `refine` now defaults
+  to `false`. The GPU's H-PLOC trees trace as fast as tinybvh's, so tinybvh builds only the meshes the GPU gives no
+  usable tree, and the swap's second build of every mesh and its node-buffer headroom are gone. **Behaviour change:**
+  pass `refine: true` for the swap as before; `holdRefinements: true` still turns it on by itself. Without `subgroups`
+  (or with `gpuFirstTrees: false`) tinybvh builds every mesh, as before.
+- **A deforming mesh whose layout readback failed** ([#8](https://github.com/pmndrs/bvh/issues/8)): its GPU tree is
+  refused (the refit needs the layout) and the mesh falls back to tinybvh, with a warning and a `fallbackReason`.
+  Before, the tree was placed and, without the swap, the mesh never took a pose.
+- **Hits at exactly `tMin`** ([#7](https://github.com/pmndrs/bvh/issues/7)): a ray traced with `tMin` at a hit's own
+  `t` finds that hit again, in every walk (binary, wide, CPU). The box tests take `tMin` lowered by 2^-12 of its
+  magnitude, the lower side's twin of #4's `tMax`; the triangle test keeps `[tMin, tMax]` exact. The trace oracle
+  re-traces every hit at its own `t` as `tMin` too.
 - **The caller's own instance table** ([#10](https://github.com/pmndrs/bvh/issues/10)): `instanceSource` on
   `SceneTrees` and `GpuTopLevel` lets the GPU top level's gather read an app's own GPU instance table (an engine's
   scene copy) through two WGSL functions the app gives, with its bindings in groups 1 and up, instead of the table

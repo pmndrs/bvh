@@ -160,15 +160,17 @@ console.log(`update: ${Number(end - start) / 1e6} ms on the GPU; builds so far: 
 
 ## GPU trees only
 
-With `refine: false`, a device with `subgroups` keeps its GPU trees: tinybvh builds only the meshes the GPU gave no
-usable tree (too big for a batch, deeper than `gpuMaxDepth`, a batch that failed), as the declared fallback, and their
-`fallbackReason` says why. It suits scenes that change often, where tinybvh's better trees would arrive too late to
-matter, and tools that compare the GPU builder alone. Each mesh's geometry is kept until its GPU tree is in (for that
-fallback). Without `subgroups`, or with `gpuFirstTrees: false`, tinybvh builds every mesh either way.
+By default (`refine: false`), a device with `subgroups` keeps its GPU trees: tinybvh builds only the meshes the GPU
+gave no usable tree (too big for a batch, deeper than `gpuMaxDepth`, a batch that failed, a deforming mesh whose layout
+readback failed), as the declared fallback, and their `fallbackReason` says why. The GPU's H-PLOC trees trace as fast
+as tinybvh's (within a few percent either way on Sponza and Bistro, [#8](https://github.com/pmndrs/bvh/issues/8)), so
+the swap would only cost a second build of every mesh and node-buffer headroom. Each mesh's geometry is kept until its
+GPU tree is in (for that fallback). Without `subgroups`, or with `gpuFirstTrees: false`, tinybvh builds every mesh
+either way. `refine: true` brings the swap back: tinybvh builds every mesh too and its tree replaces the GPU's.
 
 {/* snippet: gpu-only */}
 ```ts
-// GPU trees only: tinybvh builds just the meshes the GPU refuses (and every mesh without subgroups).
+// GPU trees only (the default, spelled out): tinybvh builds just the meshes the GPU refuses (and every mesh without subgroups).
 const trees = await SceneTrees.create(device, { refine: false });
 ```
 
@@ -246,7 +248,7 @@ const trees = await SceneTrees.create(device, {
 | `workers` | a pool of its own | A `BvhWorkerPool` to share, or options for the one it makes (and disposes). The scene's own pool ends workers idle for 30 s (`SCENE_WORKER_IDLE_TIMEOUT_MS`) unless the options set `idleTimeoutMs`. |
 | `transferGeometry` | `false` | Move each mesh's arrays into the worker instead of copying them. |
 | `mergeStaticInstances` | `true` | [Merged static instances](/scenes/merged-static): instances added with `static: true` before the first update merge into world-space trees. Nothing else is touched. |
-| `refine` | `true` | tinybvh builds every mesh too and its tree replaces the GPU's. `false`: [GPU trees only](#gpu-trees-only). |
+| `refine` | `false` | [GPU trees only](#gpu-trees-only): tinybvh builds just the meshes the GPU refuses. `true`: tinybvh builds every mesh too and its tree replaces the GPU's (the swap). `holdRefinements: true` turns it on when it is left out. |
 | `holdRefinements` | `false` | tinybvh trees wait until `releaseRefinements()`, for tools that check a scene mid-swap. |
 | `gpuMaxDepth` | `GPU_TREE_MAX_DEPTH` (47) | Deeper trees are refused, keeping every tree within the walk's stack. |
 | `topLevel` | `'auto'` | The GPU top level with subgroups, the CPU one without. `'cpu'`: always the CPU one. |
