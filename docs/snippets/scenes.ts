@@ -5,6 +5,11 @@ import { SceneTrees, type MeshGeometry } from '@pmndrs/bvh';
 
 // #endregion
 
+// #region instance-source
+import type { GpuTopLevelInstanceSnapshot, GpuTopLevelInstanceSource } from '@pmndrs/bvh';
+
+// #endregion
+
 export async function sceneTrees(device: GPUDevice, chair: MeshGeometry, chairMatrices: readonly Float32Array[]): Promise<SceneTrees> {
     // #region scene-trees
     const trees = await SceneTrees.create(device, {
@@ -106,6 +111,41 @@ export function bindings(trees: SceneTrees, rebind: (buffers: SceneTrees['buffer
     };
     // #endregion
     afterUpdate();
+}
+
+export async function instanceSource(
+    device: GPUDevice,
+    myInstancesLayout: GPUBindGroupLayout,
+    myInstancesGroup: GPUBindGroup,
+    snapshotMyInstances: () => GpuTopLevelInstanceSnapshot,
+): Promise<SceneTrees> {
+    // #region instance-source
+    // Your instance table, as your own shaders read it, bound in group 1 (group 0 is the gather's).
+    const source: GpuTopLevelInstanceSource = {
+        wgsl: /* wgsl */ `
+            struct MyInstance { objectToWorld: array<vec4f, 3>, worldToObject: array<vec4u, 3>, ids: vec4u } // worldToObject: the f32 rows' bits
+            @group(1) @binding(0) var<storage, read> myInstances: array<MyInstance>;
+
+            fn bvhGatherSourceInstance(slot: u32) -> BvhGatherInstance {
+                let ids = myInstances[slot].ids; // mesh handle, hit.instance, record flags, alive
+                return BvhGatherInstance(ids.x, ids.y, ids.z, ids.w != 0u);
+            }
+            fn bvhGatherSourceTransform(slot: u32) -> BvhGatherTransform {
+                let m = myInstances[slot];
+                return BvhGatherTransform(m.objectToWorld[0], m.objectToWorld[1], m.objectToWorld[2], m.worldToObject[0], m.worldToObject[1], m.worldToObject[2]);
+            }`,
+        bindGroupLayouts: [myInstancesLayout],
+        bindGroups: () => [myInstancesGroup], // asked for at each refit: the same group while your buffer stays
+        snapshot: snapshotMyInstances, // only when a top-level shape is built or checked, never per move
+    };
+    const trees = await SceneTrees.create(device, { instanceSource: source });
+
+    // Each frame: you wrote your table yourself; say what changed.
+    const encoder = device.createCommandEncoder();
+    trees.update(encoder, { instancesChanged: true, instanceSetChanged: false });
+    device.queue.submit([encoder.finish()]);
+    // #endregion
+    return trees;
 }
 
 export function runtimeChanges(trees: SceneTrees, lamp: MeshGeometry, matrix: Float32Array, moved: Float32Array): void {
