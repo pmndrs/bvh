@@ -203,6 +203,24 @@ describe('merging after the first update', () => {
         scene.dispose();
     });
 
+    it('an idle update does no per-group or per-member merge work, however many instances are merged', async () => {
+        const { scene, frame } = await ownScene();
+        const quad = tessellatedQuad(1, 0.1);
+        for (let index = 0; index < 400; index++) scene.addInstance({ mesh: scene.addMesh({ positions: quad.positions.slice(), indices: quad.indices?.slice() ?? null }), objectToWorld: randomAffine(createRandom(index), { extent: 4 }), static: true });
+        frame();
+        await scene.whenBuilt();
+        frame();
+        frame();
+        expect(scene.counts.mergedInstances).toBe(400);
+        const internals = scene as unknown as { settled: () => boolean; membersOf: () => unknown[] };
+        const settled = vi.spyOn(internals, 'settled');
+        const membersOf = vi.spyOn(internals, 'membersOf');
+        for (let round = 0; round < 10; round++) frame();
+        expect(settled).not.toHaveBeenCalled();
+        expect(membersOf).not.toHaveBeenCalled();
+        scene.dispose();
+    });
+
     it('a member of a group a combination takes in leaves: the combination is dropped, the group regroups, and rays stay right', async () => {
         const { pool, scene, add, frame, handles } = await ownScene();
         const live: Placed[] = [];

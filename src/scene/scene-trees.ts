@@ -1268,6 +1268,10 @@ export class SceneTrees {
     private unmerged = 0;
     private regroups = 0;
     private combined = 0;
+    /** A group was made, placed, left or removed since the last look for groups to combine: idle updates look at none. */
+    private combineDirty = false;
+    /** Groups with a next version in flight (not their first), the only ones whose version can fail. */
+    private readonly versionsBuilding = new Set<number>();
     private regroupsFailed = 0;
     /** Groups a combination placed in this update took the place of: removed after the placements. */
     private replacedGroups: MergedGroup[] = [];
@@ -2701,6 +2705,7 @@ export class SceneTrees {
         const group: MergedGroup = { id, tableSlot: this.meshSlots.take(), instanceSlot: this.instanceSlots.take(), mask: version.merge.mask, placed: null, dissolving: false, replaces, replacedBy: null, failedGeneration: 0, attempts: 0 };
         this.groups.set(id, group);
         this.groupRecords.set(group.instanceSlot, id);
+        this.combineDirty = true;
         const state = this.newMeshSlot(key, id, version.merge.geometry, version.merge.sourceInstances.length);
         state.merge = version;
         this.meshes.set(key, state);
@@ -2726,6 +2731,8 @@ export class SceneTrees {
      * Indexed scenes keep each group within `MAX_MERGED_SOURCES` sources.
      */
     private combineGroups(): void {
+        if (!this.combineDirty) return;
+        this.combineDirty = false;
         for (const group of this.groups.values()) if (group.replaces.length > 0) return;
         const tiers = new Map<string, MergedGroup[]>();
         for (const group of this.groups.values()) {
@@ -2786,6 +2793,7 @@ export class SceneTrees {
             this.unmergeAway(mesh);
         }
         const group = this.groups.get(member.group);
+        this.combineDirty = true;
         // A new leave: a group that gave up on its next version tries again.
         if (group) group.attempts = Math.min(group.attempts, MAX_REGROUP_ATTEMPTS - 1);
         this.regroupAsked.add(member.group);
@@ -2834,7 +2842,8 @@ export class SceneTrees {
      * ones included, until another of its instances leaves).
      */
     private noteFailedVersions(): void {
-        for (const group of this.groups.values()) {
+        for (const id of this.versionsBuilding) {
+            const group = this.groups.get(id)!;
             const state = this.meshes.get(groupKey(group.id));
             if (!state || state.generation === group.failedGeneration || !this.versionFailed(group, state)) continue;
             group.failedGeneration = state.generation;
@@ -2898,6 +2907,7 @@ export class SceneTrees {
         this.retirePositions(state);
         next.generation = state.generation + 1;
         next.merge = version;
+        this.versionsBuilding.add(group.id);
         this.meshes.set(state.slot, next);
         // Shapes built meanwhile take the union of the traced tree's box and the new version's, as replaceMesh's do.
         const traced = this.placed.get(state.slot)?.bounds;
@@ -2989,6 +2999,8 @@ export class SceneTrees {
         this.meshSlots.give(group.tableSlot);
         this.groups.delete(group.id);
         this.groupRecords.delete(group.instanceSlot);
+        this.versionsBuilding.delete(group.id);
+        this.combineDirty = true;
         this.dirtyInstances.add(group.instanceSlot);
         this.regroupAsked.delete(group.id);
         this.cpuTopLevelStale = true;
@@ -4369,6 +4381,8 @@ export class SceneTrees {
      */
     private groupPlaced(state: MeshSlot): void {
         const group = this.groups.get(state.group)!;
+        this.combineDirty = true;
+        if (state.generation !== group.failedGeneration) this.versionsBuilding.delete(group.id);
         const version = state.merge!;
         // A refinement of the version in place (the swap to tinybvh's tree) changes nothing here.
         if (group.placed === version) return;
