@@ -73,6 +73,9 @@ export interface StaticMergeSource {
     /** The source's first triangle in the group's geometry, and how many it has. */
     readonly firstTriangle: number;
     readonly triangleCount: number;
+    /** The source's first vertex in the group's geometry, and how many it has (its mesh's, each transformed once). */
+    readonly firstVertex: number;
+    readonly vertexCount: number;
     /** The transform's determinant is negative: the source's triangles carry the flip bit. */
     readonly mirrored: boolean;
     /** The transform the triangles were moved with (a copy). Assembly refuses the instance if its transform differs. */
@@ -264,6 +267,8 @@ export function mergeStaticGeometry(
                 meshIndex: instance.meshIndex,
                 firstTriangle: triangleBase,
                 triangleCount: triangles,
+                firstVertex: vertexBase,
+                vertexCount,
                 mirrored: member.mirrored,
                 objectToWorld: Float64Array.from({ length: 16 }, (_, k) => instance.objectToWorld[k]),
                 material: material === 0 ? NO_MATERIAL : material - 1,
@@ -285,6 +290,83 @@ export function mergeStaticGeometry(
     });
 
     return { groups, instanced: Uint32Array.from(instanced), meshNeeded, instanceCount: instances.length };
+}
+
+/** One group's sources for {@link combineStaticGroups}: those `keep` accepts (all without it). */
+export interface StaticGroupPart {
+    readonly group: StaticMergeGroup;
+    readonly keep?: (source: StaticMergeSource) => boolean;
+}
+
+/**
+ * A new group of the kept sources of one or more groups of one mask, in the
+ * order given (each part's sources in their order): `SceneTrees` regroups
+ * with it when merged instances leave a group, and when small groups are
+ * combined. Each source's world-space vertices, triangles (indices rebased),
+ * ids, flip bits and materials are copied as they are, bit for bit, so the
+ * new group's triangles are exactly the old ones'. Pure: nothing is built.
+ * Returns null when no source is kept.
+ *
+ * Throws a RangeError for parts of different masks, or more triangles than a
+ * merged mesh holds. The caller keeps an indexed scene's source cap
+ * (`MAX_MERGED_SOURCES`). Needs each group's geometry: a group's arrays must
+ * not have been moved into a worker.
+ */
+export function combineStaticGroups(parts: readonly StaticGroupPart[]): StaticMergeGroup | null {
+    const kept = parts.map(({ group, keep }) => ({ group, sources: keep ? group.sources.filter(keep) : group.sources }));
+    const all = kept.flatMap((part) => part.sources);
+    if (all.length === 0) return null;
+    const mask = kept[0].group.mask;
+    if (kept.some((part) => part.group.mask !== mask)) throw new RangeError('combineStaticGroups: the groups have different masks');
+    let triangles = 0;
+    let vertices = 0;
+    for (const source of all) {
+        triangles += source.triangleCount;
+        vertices += source.vertexCount;
+    }
+    if (triangles > MAX_REFERENCE_INDEX) throw new RangeError(`combineStaticGroups: ${triangles} triangles do not fit one merged mesh (${MAX_REFERENCE_INDEX})`);
+    const positions = new Float32Array(vertices * 3);
+    const indices = new Uint32Array(triangles * 3);
+    const sourceInstances = new Uint32Array(triangles);
+    const sourceTriangles = new Uint32Array(triangles);
+    const flipFrontFace = new Uint8Array(triangles);
+    const sourceMaterials = new Uint16Array(triangles);
+    const anyFlags = kept.some((part) => part.sources.length > 0 && part.group.geometry.triangleFlags);
+    const triangleFlags = anyFlags ? new Uint32Array(triangles) : null;
+    const sources: StaticMergeSource[] = [];
+    let vertexBase = 0;
+    let triangleBase = 0;
+    for (const { group, sources: partSources } of kept) {
+        const { positions: from, indices: fromIndices, triangleFlags: fromFlags } = group.geometry;
+        if (!fromIndices || from.length < 3 * group.sources.reduce((total, source) => total + source.vertexCount, 0)) {
+            throw new RangeError("combineStaticGroups: a group's geometry is gone (moved into a worker?)");
+        }
+        for (const source of partSources) {
+            const { firstTriangle, triangleCount, firstVertex, vertexCount } = source;
+            positions.set(from.subarray(firstVertex * 3, (firstVertex + vertexCount) * 3), vertexBase * 3);
+            const shift = vertexBase - firstVertex;
+            for (let at = firstTriangle * 3, to = triangleBase * 3; at < (firstTriangle + triangleCount) * 3; at++, to++) indices[to] = fromIndices[at] + shift;
+            sourceInstances.set(group.sourceInstances.subarray(firstTriangle, firstTriangle + triangleCount), triangleBase);
+            sourceTriangles.set(group.sourceTriangles.subarray(firstTriangle, firstTriangle + triangleCount), triangleBase);
+            flipFrontFace.set(group.flipFrontFace.subarray(firstTriangle, firstTriangle + triangleCount), triangleBase);
+            sourceMaterials.set(group.sourceMaterials.subarray(firstTriangle, firstTriangle + triangleCount), triangleBase);
+            if (triangleFlags && fromFlags) triangleFlags.set(fromFlags.subarray(firstTriangle, firstTriangle + triangleCount), triangleBase);
+            sources.push({ ...source, objectToWorld: source.objectToWorld.slice(), firstTriangle: triangleBase, firstVertex: vertexBase });
+            vertexBase += vertexCount;
+            triangleBase += triangleCount;
+        }
+    }
+    return {
+        geometry: { positions, indices, triangleFlags },
+        sourceInstances,
+        sourceTriangles,
+        flipFrontFace,
+        sourceMaterials,
+        sources,
+        contributesToGi: true,
+        visible: true,
+        mask,
+    };
 }
 
 /**

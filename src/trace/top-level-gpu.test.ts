@@ -6,10 +6,11 @@
  * the real gather are checked on GPUs (tests/gpu/pages/scene-trees).
  */
 
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createFakeGpu, type FakeBuffer } from '../../tests/support/fake-gpu.ts';
 import { HOST_INSTANCE_SOURCE_STAND_IN, HOST_INSTANCE_SOURCE_WGSL, HostInstanceTable } from '../../tests/support/host-instance-table.ts';
-import { gatherSourceStandIn, gatherStandIn } from '../../tests/support/top-level-gather.ts';
+import { gatherMergedRecordsStandIn, gatherSourceStandIn, gatherStandIn } from '../../tests/support/top-level-gather.ts';
 import { INSTANCE_FLAG, INSTANCE_MASK_SHIFT, MATERIAL_SHIFT, INSTANCE_RECORD_WORDS, INSTANCE_WORD, TOP_HEADER_WORD, TOP_LEVEL_HEADER_WORDS } from '../gpu-layout.ts';
 import { createRandom, randomAffine } from './oracle-fixtures.ts';
 import { MERGED_INSTANCE_INDEX } from './static-merge.ts';
@@ -450,6 +451,8 @@ describe('the GPU top level with an instance source', () => {
         expect(() => topLevelInputFromSnapshot({ ...good, flags: good.flags.subarray(1) }, () => {})).toThrow(/1 flags/);
         expect(() => topLevelInputFromSnapshot({ ...good, objectToWorld: good.objectToWorld.subarray(16) }, () => {})).toThrow(/objectToWorld/);
         expect(() => topLevelInputFromSnapshot({ ...good, slots: Uint32Array.of(3, 3) }, () => {})).toThrow(/more than once/);
+        // `static` is SceneTrees' business (merging): the top level ignores it, a wrong length included.
+        expect(() => topLevelInputFromSnapshot({ ...good, static: Uint8Array.of(1) }, () => {})).not.toThrow();
         // The input is a copy: its buffers move into the worker, the caller's arrays stay.
         const input = topLevelInputFromSnapshot(good, () => {});
         expect(input.slots.buffer).not.toBe(good.slots.buffer);
@@ -467,6 +470,195 @@ describe('the GPU top level with an instance source', () => {
         await top.whenIdle();
         expect(frame).toThrow(/0 bind groups for its 1 layouts/);
         top.dispose();
+    });
+});
+
+describe('the GPU top level with an instance source and records of its own (mergedRecords)', () => {
+    it("compiles one kernel: only its two record reads differ, and the gather without them is the same text as before", () => {
+        const own = topLevelGatherWgsl();
+        const sourced = topLevelGatherWgsl(HOST_INSTANCE_SOURCE_WGSL);
+        const mixed = topLevelGatherWgsl(HOST_INSTANCE_SOURCE_WGSL, { mergedRecords: true });
+        // The gather without the option is the text origin/main (b4d8961, 0.1.2) compiled, byte for byte: its sha256,
+        // taken from that checkout's topLevelGatherWgsl() and topLevelGatherWgsl(HOST_INSTANCE_SOURCE_WGSL).
+        const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+        expect(sha256(own)).toBe('afa619ac5b485e65f60c3719bcf5a3708ebceabd94e965f0ff263ad3ba578012');
+        expect(sha256(sourced)).toBe('bcee2d91ca04dc14a6c4adc009702e6055e03e4251730d8287fe2f17b94ad242');
+        // The option needs a source: without one it changes nothing.
+        expect(topLevelGatherWgsl(undefined, { mergedRecords: true })).toBe(own);
+        // A merged source slot's instance is not live, whatever the source says (the GPU pages catch a gather that forgets).
+        expect(mixed).toContain(['var instance = bvhGatherSourceInstance(slot);', '    if (bvhGatherSourceMerged(slot)) {', '        instance.live = false;', '    }', '    return instance;'].join('\n'));
+        expect(mixed).toContain('return word < arrayLength(&bvhGatherMergedSources) && (bvhGatherMergedSources[word] & (1u << (slot & 31u))) != 0u;');
+        expect(topLevelGatherWgsl(HOST_INSTANCE_SOURCE_WGSL, { mergedRecords: false })).toBe(sourced);
+        const kernel = (wgsl: string) => wgsl.slice(wgsl.indexOf('@compute'));
+        expect(kernel(mixed)).toBe(kernel(own).replace('bvhGatherSourceInstance(slot)', 'bvhGatherRecordInstance(slot)').replace('bvhGatherSourceTransform(slot)', 'bvhGatherRecordTransform(slot)'));
+        expect(kernel(mixed)).not.toBe(kernel(own));
+        expect(mixed).toContain(HOST_INSTANCE_SOURCE_WGSL);
+        expect(mixed).toContain('@group(0) @binding(5) var<storage, read> bvhGatherInstances');
+        expect(mixed).toContain('@group(0) @binding(6) var<storage, read> bvhGatherMergedSources');
+        // Its own rows go into the record as integers too.
+        expect(mixed).not.toMatch(/bitcast<vec4f>\(bvhGatherInstances\[entryBase \+ [345]u\]\)/);
+        const declared = [...mixed.matchAll(/(?:var<[^>]+>|const|fn|struct)\s+([A-Za-z_]\w*)/g)].map((match) => match[1]).filter((name) => !name.startsWith('host'));
+        expect(declared.every((name) => /^(bvh|Bvh|BVH_)/.test(name))).toBe(true);
+    });
+
+    it('traces the source and its own records, empties a merged source slot with no new shape, and says which slots a shape holds', async () => {
+        const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhTopLevelGather: gatherMergedRecordsStandIn(HOST_INSTANCE_SOURCE_STAND_IN) } });
+        const host = new HostInstanceTable(gpu.device, 16);
+        const source = host.source();
+        const top = new GpuTopLevel(gpu.device, { buildIn: 'main', instanceSource: source, mergedRecords: true, qualityCheckIntervalMs: Infinity });
+        await top.prepare();
+        const frame = (changes: { instancesChanged?: boolean; instanceSetChanged?: boolean } = {}) => {
+            const encoder = gpu.createEncoder();
+            top.update(encoder, { deepestMesh: 1, ...changes });
+            gpu.submit(encoder);
+            return encoder as unknown as { commands: { dispatch?: { entryPoint: string } }[] };
+        };
+        const otherBounds = [-2, -2, -2, 2, 2, 2];
+        top.setMeshTree(0, { nodeOffset: 10, triangleOffset: 20, bounds: BOUNDS });
+        top.setMeshTree(1, { nodeOffset: 30, triangleOffset: 40, bounds: otherBounds });
+        host.write(0, { meshSlot: 0, instanceIndex: 7, objectToWorld: translation(0), material: 2 });
+        host.write(1, { meshSlot: 0, instanceIndex: 8, objectToWorld: translation(3), mask: 0x0f });
+        // Its own table: a merged group's record (slot 0), and the source's slot 1 is merged into it.
+        top.setInstance(0, { meshSlot: 1, instanceIndex: 0, objectToWorld: IDENTITY_TRANSFORM, merged: true, mask: 0x0f });
+        top.setSourceSlotMerged(1, true);
+        expect(top.inShape(0, 'own')).toBe(false);
+        frame({ instanceSetChanged: true });
+        await top.whenIdle();
+        // Only the shape in use counts: an arrived shape once it is swapped in (here by swapArrivedShape, as SceneTrees
+        // does at the start of its update), never before, since its swap can still fail.
+        expect(top.inShape(0, 'own')).toBe(false);
+        expect(top.swapArrivedShape(1)).toBeNull();
+        expect([top.inShape(0, 'source'), top.inShape(1, 'source'), top.inShape(0, 'own'), top.inShape(1, 'own'), top.inShape(2, 'source')]).toEqual([true, true, true, false, false]);
+        frame();
+        expect(top.instanceCount).toBe(3);
+        expect(top.inShape(0, 'own')).toBe(true);
+        const bytes = (top.buffer as unknown as FakeBuffer).bytes;
+        const recordOf = (instanceIndex: number) => {
+            for (let record = 0; record < top.instanceCount; record++) {
+                const words = new Uint32Array(bytes.buffer, (TOP_LEVEL_HEADER_WORDS + record * INSTANCE_RECORD_WORDS) * 4, INSTANCE_RECORD_WORDS);
+                if (words[INSTANCE_WORD.instanceIndex] === instanceIndex) return Array.from(words);
+            }
+            throw new Error(`no record for ${instanceIndex}`);
+        };
+        const cpu = buildTopLevel([
+            { instanceIndex: 7, nodeOffset: 10, triangleOffset: 20, meshBounds: BOUNDS, objectToWorld: translation(0), material: 2 },
+            { instanceIndex: 8, nodeOffset: 10, triangleOffset: 20, meshBounds: BOUNDS, objectToWorld: translation(3), mask: 0x0f },
+            { instanceIndex: MERGED_INSTANCE_INDEX, nodeOffset: 30, triangleOffset: 40, meshBounds: otherBounds, objectToWorld: IDENTITY_TRANSFORM, merged: true, mask: 0x0f },
+        ]);
+        const cpuRecordOf = (instanceIndex: number) => {
+            for (let record = 0; record < 3; record++) {
+                const words = new Uint32Array(cpu.buffer, (TOP_LEVEL_HEADER_WORDS + record * INSTANCE_RECORD_WORDS) * 4, INSTANCE_RECORD_WORDS);
+                if (words[INSTANCE_WORD.instanceIndex] === instanceIndex) return Array.from(words);
+            }
+            throw new Error('missing');
+        };
+        expect(recordOf(7)).toEqual(cpuRecordOf(7));
+        expect(recordOf(MERGED_INSTANCE_INDEX)).toEqual(cpuRecordOf(MERGED_INSTANCE_INDEX));
+        // The merged source slot: an empty record (only its instance index), never entered.
+        expect(recordOf(8)).toEqual([...new Array(INSTANCE_WORD.instanceIndex).fill(0), 8, 0]);
+
+        // The slot leaves its group: traced from the next update, as the CPU top level writes it, with the same shape.
+        const shapes = top.counters.shapesBuilt;
+        top.setSourceSlotMerged(1, false);
+        expect(gathers(frame())).toBe(1);
+        expect(recordOf(8)).toEqual(cpuRecordOf(8));
+        expect(top.counters.shapesBuilt).toBe(shapes);
+        // Setting a bit twice changes nothing; slots past 2^31 - 1 have no record key.
+        top.setSourceSlotMerged(1, false);
+        expect(gathers(frame())).toBe(0);
+        expect(() => top.setSourceSlotMerged(2 ** 31, true)).toThrow(RangeError);
+        // Bits for slots past the first words grow the bitset (a buffer of its own, rebound).
+        top.setSourceSlotMerged(1000, true);
+        expect(top.isSourceSlotMerged(1000)).toBe(true);
+        expect(gathers(frame())).toBe(1);
+        // An arrived shape whose swap fails (too deep for the trace stack with these meshes) is dropped: its records never count.
+        top.setInstance(1, { meshSlot: 1, instanceIndex: 0, objectToWorld: IDENTITY_TRANSFORM, merged: true });
+        frame();
+        await top.whenIdle();
+        expect(top.inShape(1, 'own')).toBe(false);
+        expect(top.swapArrivedShape(1000)).toBeInstanceOf(RangeError);
+        expect(top.inShape(1, 'own')).toBe(false);
+        top.dispose();
+        expect(gpu.buffers.filter((buffer) => buffer.label.includes('top level')).every((buffer) => buffer.destroyed)).toBe(true);
+
+        // Without mergedRecords, a source's top level keeps no table and refuses the bits.
+        const plain = new GpuTopLevel(gpu.device, { buildIn: 'main', instanceSource: host.source() });
+        expect(() => plain.setSourceSlotMerged(0, true)).toThrow(/mergedRecords/);
+        expect(() => plain.setInstance(0, { meshSlot: 0, instanceIndex: 0, objectToWorld: IDENTITY_TRANSFORM })).toThrow(/instanceSource/);
+        plain.dispose();
+    });
+});
+
+describe('the GPU top level: when retired buffers are freed', () => {
+    // The contract (SceneTrees.update): the caller submits each update's encoder before the next update, which frees
+    // what that frame's commands read. A shape swapped in early (swapArrivedShape, at the start of SceneTrees' update)
+    // retires the buffer it outgrows there, so that update frees it, as a mesh table grown while SceneTrees places
+    // trees in its update always was. Nothing recorded after the swap reads it: the update records into the new one.
+    it('an early swap that grows the top level frees the old buffer at that update: the frame before ran on it, the update records only the new one', async () => {
+        const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhTopLevelGather: gatherStandIn } });
+        const top = new GpuTopLevel(gpu.device, { buildIn: 'main', qualityCheckIntervalMs: Infinity });
+        await top.prepare();
+        const update = () => {
+            const encoder = gpu.createEncoder();
+            top.update(encoder, { deepestMesh: 1 });
+            return encoder;
+        };
+        /** A host's trace reading the top level, as a frame's commands do (a copy, so the fake device checks the buffer). */
+        const hostFrame = () => {
+            const encoder = gpu.createEncoder();
+            encoder.copyBufferToBuffer(top.buffer, 0, scratch, 0, 16);
+            return encoder;
+        };
+        const scratch = gpu.device.createBuffer({ label: 'host scratch', size: 16, usage: 0 });
+        top.setMeshTree(0, { nodeOffset: 0, triangleOffset: 0, bounds: BOUNDS });
+        top.setInstance(0, { meshSlot: 0, instanceIndex: 0, objectToWorld: translation(0) });
+        gpu.submit(update());
+        await top.whenIdle();
+
+        // Frame N: the host's commands read the header-only buffer; it submits them before the next update.
+        const old = top.buffer as unknown as FakeBuffer;
+        const version = top.version;
+        gpu.submit(hostFrame());
+        // SceneTrees' update N+1 starts: the shape is swapped in early and needs a bigger buffer. The swap frees nothing.
+        expect(top.swapArrivedShape(1)).toBeNull();
+        expect(top.buffer).not.toBe(old);
+        expect(top.version).toBe(version + 1);
+        expect(old.destroyed).toBe(false);
+        // The update frees it, and what it records (the gather and refit) uses only the new buffer: its submit runs.
+        const encoder = update();
+        expect(old.destroyed).toBe(true);
+        expect(() => gpu.submit(encoder)).not.toThrow();
+        // A host that rebinds when the version changes traces on the new buffer.
+        expect(() => gpu.submit(hostFrame())).not.toThrow();
+        top.dispose();
+    });
+
+    it('a frame not submitted before the next update is outside the contract: the update frees what it reads, early swap or not', async () => {
+        for (const early of [true, false]) {
+            const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhTopLevelGather: gatherStandIn } });
+            const top = new GpuTopLevel(gpu.device, { buildIn: 'main', qualityCheckIntervalMs: Infinity });
+            await top.prepare();
+            const scratch = gpu.device.createBuffer({ label: 'host scratch', size: 16, usage: 0 });
+            top.setMeshTree(0, { nodeOffset: 0, triangleOffset: 0, bounds: BOUNDS });
+            top.setInstance(0, { meshSlot: 0, instanceIndex: 0, objectToWorld: translation(0) });
+            let encoder = gpu.createEncoder();
+            top.update(encoder, { deepestMesh: 1 });
+            gpu.submit(encoder);
+            await top.whenIdle();
+            // A host frame that reads the mesh table, held back past the next update.
+            const held = gpu.createEncoder();
+            const table = gpu.buffers.find((buffer) => buffer.label.includes('top level mesh table'))!;
+            held.copyBufferToBuffer(table as unknown as GPUBuffer, 0, scratch, 0, 16);
+            // The mesh table grows (a mesh slot past it, as SceneTrees places a new mesh's tree in its update).
+            top.setMeshTree(100, { nodeOffset: 0, triangleOffset: 0, bounds: BOUNDS });
+            if (early) expect(top.swapArrivedShape(1)).toBeNull();
+            encoder = gpu.createEncoder();
+            top.update(encoder, { deepestMesh: 1 });
+            gpu.submit(encoder);
+            expect(table.destroyed).toBe(true);
+            expect(() => gpu.submit(held)).toThrow(/destroyed/);
+            top.dispose();
+        }
     });
 });
 

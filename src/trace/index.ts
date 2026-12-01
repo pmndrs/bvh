@@ -229,6 +229,7 @@ export {
 } from './top-level-async.ts';
 export {
     GpuTopLevel,
+    MAX_MERGED_RECORDS_SOURCE_SLOT,
     packTopLevelInstance,
     QUALITY_CHECK_INTERVAL_MS,
     TOP_LEVEL_INSTANCE_ENTRY_WORD,
@@ -244,6 +245,7 @@ export {
     type GpuTopLevelInstanceSource,
     type GpuTopLevelOptions,
     type PlacedMeshTree,
+    type TopLevelGatherWgslOptions,
 } from './top-level-gpu.ts';
 export {
     assembleTraceScene,
