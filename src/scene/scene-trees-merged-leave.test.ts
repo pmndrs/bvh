@@ -15,20 +15,20 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFakeGpu, type FakeBuffer, type FakeGpu } from '../../tests/support/fake-gpu.ts';
+import { HeldPool, settle } from '../../tests/support/held-pool.ts';
 import { HOST_INSTANCE_SOURCE_STAND_IN, HostInstanceTable } from '../../tests/support/host-instance-table.ts';
 import { SCENE_KERNELS } from '../../tests/support/scene-stand-ins.ts';
 import { gatherMergedRecordsStandIn, gatherStandIn } from '../../tests/support/top-level-gather.ts';
 import { INSTANCE_FLAG, INSTANCE_RECORD_WORDS, INSTANCE_WORD, TOP_HEADER_WORD, TOP_LEVEL_HEADER_WORDS, type NodeFormat, type TriangleLeaves } from '../gpu-layout.ts';
 import { createCpuTracer, type CpuHit } from '../trace/cpu-traversal.ts';
 import { buildMeshBvhAsync } from '../trace/mesh-bvh-build.ts';
-import type { MeshBvh, MeshBvhBuildOptions, MeshGeometry } from '../trace/mesh-bvh.ts';
+import type { MeshGeometry } from '../trace/mesh-bvh.ts';
 import { createRandom, randomAffine, randomRays, randomTriangleSoup, tessellatedQuad } from '../trace/oracle-fixtures.ts';
 import type { TraceRay } from '../trace/rays.ts';
 import { assembleTraceScene, type TraceSceneData } from '../trace/scene-assembly.ts';
 import { MERGED_INSTANCE_INDEX } from '../trace/static-merge.ts';
 import { buildTopLevel, type Mat4, type TopLevelBvh } from '../trace/top-level.ts';
 import type { GpuTopLevel } from '../trace/top-level-gpu.ts';
-import { createBvhWorkerPool, type BvhBuildRequest, type BvhWorkerPool } from '../worker/pool.ts';
 import { SceneTrees, type SceneTreesOptions, type SceneTreesUpdateOptions } from './scene-trees.ts';
 
 afterEach(() => {
@@ -41,45 +41,6 @@ const GEOMETRIES: readonly MeshGeometry[] = (() => {
 })();
 const TREES = Promise.all(GEOMETRIES.map((geometry) => buildMeshBvhAsync(geometry)));
 
-/**
- * tinybvh on this thread, with builds the test holds: a build whose geometry
- * `holds` accepts answers only once {@link release} lets it.
- */
-class HeldPool implements BvhWorkerPool {
-    private readonly inner = createBvhWorkerPool({ worker: 'never' });
-    holds: (geometry: MeshGeometry) => boolean = () => false;
-    private readonly held: { readonly geometry: MeshGeometry; readonly release: () => void }[] = [];
-    get usesWorkers(): boolean {
-        return false;
-    }
-    get inlineReason(): string | null {
-        return this.inner.inlineReason;
-    }
-    get size(): number {
-        return 1;
-    }
-    get stats() {
-        return this.inner.stats;
-    }
-    get waiting(): number {
-        return this.held.length;
-    }
-    build(geometry: MeshGeometry, options?: MeshBvhBuildOptions, request?: BvhBuildRequest): Promise<MeshBvh> {
-        const result = this.inner.build(geometry, options, { ...request, transferInput: false });
-        if (!this.holds(geometry)) return result;
-        return new Promise<void>((release) => this.held.push({ geometry, release })).then(() => result);
-    }
-    release(): void {
-        this.holds = () => false;
-        for (const build of this.held.splice(0)) build.release();
-    }
-    dispose(): void {
-        this.inner.dispose();
-    }
-}
-
-/** Lets builds on this thread (later turns) answer. */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 
 interface SceneInstance {
     readonly meshSlot: number;

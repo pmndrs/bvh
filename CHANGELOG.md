@@ -5,6 +5,18 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **Merging after the first update, for scenes that stream in.** **Behaviour change:** a static instance added with
+  (or before) a mesh whose builds start in a later update now merges, into a new group of its own (one per mask per
+  update); before, only the first update merged and later statics stayed instances. A group that is built is never
+  rebuilt for late statics. Small groups are combined on a budget: when `MERGED_GROUP_FAN_IN` (4) settled groups of
+  one mask share a size tier (`floor(log4(triangles))`), they are combined into one, built as a new group and placed
+  in the update that removes them (on the GPU top level, once the shape holds its record), one combination at a
+  time; a member that leaves one of them drops the combination. Each triangle is rebuilt once per tier it climbs:
+  O(T log T) for a stream of T triangles. An instance of a mesh that already has (or had) a tree never merges, so
+  nothing traced on its own is ever hidden by a merge. With an instance source the merge reads the snapshot of each
+  update that reports a set change (shared with the shape build). Movable scene files streamed in after the first
+  update merge their statics into new groups too. New: `counts.groupsCombined`, `SceneTrees.mergedGroups`. The CPU
+  top level now takes a source's reported changes when it rebuilds (they stayed set before; nothing read them).
 - **Merged static instances leave their groups instead of throwing.** **Behaviour change:** `setTransform`,
   `setInstance` (visibility, `contributesToGi`, mask or material), `removeInstance` and `replaceMesh` on a merged
   instance (or its merged-away mesh) no longer throw: the instance leaves its group. The group's next version (its

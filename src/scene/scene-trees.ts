@@ -38,7 +38,10 @@
  *   (`buildTopLevel`, rebuilt on this thread when something changed) without.
  * - **Merged static instances** (`mergeStaticInstances`, on by default): at
  *   the first update, the instances added so far with `static: true` are
- *   merged (static-merge.ts; nothing else is), and each
+ *   merged (static-merge.ts; nothing else is); later, those that arrive with
+ *   a mesh whose builds start in that update merge into new groups of their
+ *   own, and small groups of one size tier are combined four at a time
+ *   ({@link MERGED_GROUP_FAN_IN}, one combination in flight). Each
  *   group's world-space mesh is built the same way as any mesh (GPU tree first,
  *   tinybvh's from a worker later: the merged Sponza takes 1.5 s, so it never
  *   runs on the main thread), unless the app gave the groups' trees
@@ -147,6 +150,8 @@ import {
     TRIANGLE_BYTES,
     INDEXED_TRIANGLE_BYTES,
     INDEXED_TRIANGLE_WORDS,
+    MAX_MERGED_SOURCES,
+    MAX_REFERENCE_INDEX,
     MESH_HEADER_WORD,
     indexedLeadingUnits,
     positionStrideFloats,
@@ -226,6 +231,15 @@ export const DEFAULT_GPU_MAX_BATCH_BYTES = 256 * 1024 * 1024;
 export const SCENE_WORKER_IDLE_TIMEOUT_MS = 30_000;
 
 const INITIAL_NODES = 1024;
+
+/**
+ * Merged groups of one mask and one size tier (`floor(log4(triangles))`)
+ * that are combined into one, once that many have settled (see
+ * `SceneTrees.combineGroups`): 4, so each triangle is rebuilt once per tier
+ * it climbs, and a mask keeps at most 3 groups per tier.
+ */
+export const MERGED_GROUP_FAN_IN = 4;
+const GROUP_FAN_IN = MERGED_GROUP_FAN_IN;
 /** A mesh handle's box in the top level's shape builds once its mesh is gone: as before any was set. */
 const EMPTY_MESH_BOUNDS: readonly number[] = [0, 0, 0, 0, 0, 0];
 const INITIAL_TRIANGLES = 2048;
@@ -308,12 +322,14 @@ export interface SceneTreesOptions {
      */
     readonly transferGeometry?: boolean;
     /**
-     * Merge static instances at the first update (see the file comment).
-     * Default true (false with an {@link instanceSource}, whose snapshot marks
-     * its static slots: `GpuTopLevelInstanceSnapshot.static`). Only instances
-     * added with `static: true` (or so marked) before the first update are
-     * merged; every other instance is untouched. `false` keeps static
-     * instances as ordinary ones.
+     * Merge static instances (see the file comment). Default true (false
+     * with an {@link instanceSource}, whose snapshot marks its static slots:
+     * `GpuTopLevelInstanceSnapshot.static`). Instances added with
+     * `static: true` (or so marked) merge at the update that starts their
+     * mesh's builds (the first update, or a later one into new groups); an
+     * instance of a mesh that already has (or had) a tree never merges.
+     * Every other instance is untouched. `false` keeps static instances as
+     * ordinary ones.
      */
     readonly mergeStaticInstances?: boolean;
     /**
@@ -639,6 +655,8 @@ export interface SceneTreeCounts {
     readonly unmerged: number;
     /** Merged groups' trees placed after a group's first: new versions without the instances that left. */
     readonly regroups: number;
+    /** Combinations placed: groups combined into one (statics that arrived after the first update; see `MERGED_GROUP_FAN_IN`). */
+    readonly groupsCombined: number;
     readonly onGpuTrees: number;
     readonly onTinybvhTrees: number;
     /** Meshes on a tree the app placed ({@link SceneTrees.placeTree}). */
@@ -802,7 +820,7 @@ export interface SceneInstanceDescriptor {
     readonly mask?: number;
     /** Per-instance material index (0-65534), written as `material + 1` in the record's flags bits 16-31. */
     readonly material?: number;
-    /** Never moves: merged with `mergeStaticInstances` if it is added before the first update. */
+    /** Never moves: merged with `mergeStaticInstances` if it is added no later than the update that starts its mesh's builds. */
     readonly static?: boolean;
 }
 
@@ -927,6 +945,10 @@ interface MergedGroup {
     placed: GroupVersion | null;
     /** Every member is leaving: the group goes, with no new version, once its leavers can be traced on their own. */
     dissolving: boolean;
+    /** A combination: the groups whose members it holds, removed in the update that places its first tree (then empty). */
+    replaces: number[];
+    /** The combination in flight that will take this group's place, or null. */
+    replacedBy: number | null;
 }
 
 /** An instance merged into a group (or waiting for its group's first tree), by key: its instance handle, or a source slot. */
@@ -1228,6 +1250,9 @@ export class SceneTrees {
     /** Merged instances that left their groups, and group trees placed after a group's first (`counts`). */
     private unmerged = 0;
     private regroups = 0;
+    private combined = 0;
+    /** Groups a combination placed in this update took the place of: removed after the placements. */
+    private replacedGroups: MergedGroup[] = [];
     private sourceChangeWarned = false;
     /** Instance source, merging: the snapshot taken in the update running now (one per update, shared with the top level's shape build). */
     private updateSnapshot: GpuTopLevelInstanceSnapshot | null = null;
@@ -1952,6 +1977,7 @@ export class SceneTrees {
             mergedInstances: this.members.size,
             unmerged: this.unmerged,
             regroups: this.regroups,
+            groupsCombined: this.combined,
             onGpuTrees,
             onTinybvhTrees,
             onAppTrees,
@@ -2202,9 +2228,10 @@ export class SceneTrees {
      * only in a quantized scene, no weld in an indexed scene, a depth within
      * `gpuMaxDepth`.
      *
-     * Returns false, and keeps nothing, when this scene merges nothing more:
-     * `mergeStaticInstances: false`, or the first update is past (static
-     * instances added from then on stay ordinary instances).
+     * Returns false, and keeps nothing, when there are no first-update groups
+     * to give trees to: `mergeStaticInstances: false`, or the first update is
+     * past (static instances added from then on merge into new groups, which
+     * build their own trees).
      */
     placeMergedTrees(trees: readonly SceneMergedTree[]): boolean {
         this.checkLive();
@@ -2356,12 +2383,16 @@ export class SceneTrees {
         if (this.mergeStatic) {
             // A source's merged slots that changed or went leave their groups (before the merge, so its snapshot is shared).
             if (this.instanceSource) this.followSource(options.staticChanged, this.sourceChanges.setChanged);
+            // Static instances of the meshes whose builds start now merge into new groups (the first update: every mesh's).
+            const made = this.planMerges();
             if (this.updates === 1) {
-                this.firstGroups = this.planMerges();
+                this.firstGroups = made;
                 this.placeMergedTreesNow();
             }
             // Groups with members leaving start their next version (built from this update on, as new geometry is).
             this.startRegroups();
+            // Small groups of one size tier are combined, one combination at a time.
+            this.combineGroups();
         }
         // A failure from here on is thrown at the end, after the rest of the update has run on the trees that are placed:
         // moves, poses, a removed mesh and the top level must not wait for a tree that can't be placed. The first one wins.
@@ -2390,6 +2421,7 @@ export class SceneTrees {
             }
         }
         // Groups every member left go, in an update where those members can be traced on their own (after the placements above).
+        for (const group of this.replacedGroups.splice(0)) this.removeGroup(group);
         this.dissolveGroups();
         // An update that started no build (every tree the app's) has nothing to report later: a whenBuilt waiting since
         // before it resolves here.
@@ -2498,14 +2530,23 @@ export class SceneTrees {
 
     /**
      * Merges the static instances of the meshes whose builds start at this
-     * update (the first update: every mesh) into world-space group meshes, and
-     * returns the new groups' numbers. The instances are `addInstance`'s, or an
-     * instance source's as its snapshot has them (marked by `static`).
+     * update (the first update: every mesh) into new world-space group meshes,
+     * and returns the new groups' numbers. The instances are `addInstance`'s,
+     * or an instance source's as its snapshot has them (marked by `static`;
+     * looked at in the first update and in updates that report a set change).
+     * Only meshes that never had a tree and start building now are looked at,
+     * so no instance that merges was ever traced on its own: it shows up when
+     * its group's first tree is placed, as a new instance does with its
+     * mesh's. Instances already merged (or leaving) count as their meshes'
+     * users, and never merge again.
      */
     private planMerges(): number[] {
         const fresh = new Set(this.newMeshes);
-        const meshSlots = [...this.meshes.values()].filter((mesh) => mesh.group < 0 && mesh.geometry !== null && fresh.has(mesh.slot));
+        const meshSlots = [...this.meshes.values()].filter(
+            (mesh) => mesh.group < 0 && mesh.geometry !== null && fresh.has(mesh.slot) && mesh.gpu === 'none' && mesh.tinybvh === 'none' && !this.placed.has(mesh.slot),
+        );
         if (meshSlots.length === 0) return [];
+        if (this.instanceSource && this.updates > 1 && !this.sourceChanges.setChanged) return [];
         const indexOf = new Map(meshSlots.map((mesh, index) => [mesh.slot, index]));
         // A deforming mesh's instances never merge: a merged range is never refit.
         const mergeable = (mesh: number) => !this.meshes.get(mesh)!.deforming;
@@ -2533,14 +2574,14 @@ export class SceneTrees {
                         contributesToGi: (flags & INSTANCE_FLAG.contributesToGi) !== 0,
                         mask: (flags >>> INSTANCE_MASK_SHIFT) & 0xff,
                         material: material === NO_MATERIAL ? undefined : material,
-                        static: snapshot.static[index] !== 0 && slot <= MAX_MERGED_RECORDS_SOURCE_SLOT && mergeable(mesh),
+                        static: snapshot.static[index] !== 0 && slot <= MAX_MERGED_RECORDS_SOURCE_SLOT && mergeable(mesh) && !this.members.has(slot),
                     },
                 });
             }
         } else {
             for (const instance of this.instances.values()) {
                 const meshIndex = indexOf.get(instance.mesh);
-                if (meshIndex === undefined || this.members.has(instance.slot)) continue;
+                if (meshIndex === undefined) continue;
                 inputs.push({
                     key: instance.slot,
                     flags: 0,
@@ -2553,7 +2594,7 @@ export class SceneTrees {
                         contributesToGi: instance.contributesToGi,
                         mask: instance.mask,
                         material: instance.material ?? undefined,
-                        static: instance.static && mergeable(instance.mesh),
+                        static: instance.static && mergeable(instance.mesh) && !this.members.has(instance.slot),
                     },
                 });
             }
@@ -2574,24 +2615,14 @@ export class SceneTrees {
         }
         const made: number[] = [];
         for (const merge of plan.groups) {
-            const id = this.nextGroup++;
-            const key = groupKey(id);
             const keys = merge.sources.map((source) => inputs[source.inputIndex].key);
-            const group: MergedGroup = { id, tableSlot: this.meshSlots.take(), instanceSlot: this.instanceSlots.take(), mask: merge.mask, placed: null, dissolving: false };
-            this.groups.set(id, group);
-            this.groupRecords.set(group.instanceSlot, id);
-            const state = this.newMeshSlot(key, id, merge.geometry, merge.sourceInstances.length);
-            state.merge = { merge, keys };
-            this.meshes.set(key, state);
-            this.gpuTopLevel?.setMeshBounds(group.tableSlot, state.bounds);
-            this.newMeshes.push(key);
+            const { id } = this.newGroup({ merge, keys });
             merge.sources.forEach((source, index) => {
                 const input = inputs[source.inputIndex];
                 this.members.set(keys[index], { key: keys[index], mesh: meshSlots[source.meshIndex].slot, instanceIndex: source.instanceIndex, group: id, flags: input.flags, objectToWorld: input.objectToWorld, leaving: null });
                 if (this.instanceSource) this.setSourceEmptied(keys[index], true);
                 else this.dirtyInstances.add(keys[index]);
             });
-            this.dirtyInstances.add(group.instanceSlot);
             made.push(id);
         }
         plan.meshNeeded.forEach((needed, index) => {
@@ -2606,6 +2637,83 @@ export class SceneTrees {
             this.arrived = this.arrived.filter((tree) => tree.slot !== mesh.slot);
         });
         return made;
+    }
+
+    /**
+     * A new merged group of `version`: its mesh (`groupKey(id)`, built from
+     * this update on), a free mesh-table slot and a record in the top level.
+     * `replaces`: the groups it takes the place of when its first tree is
+     * placed (a combination; see {@link combineGroups}).
+     */
+    private newGroup(version: GroupVersion, replaces: number[] = []): MergedGroup {
+        const id = this.nextGroup++;
+        const key = groupKey(id);
+        const group: MergedGroup = { id, tableSlot: this.meshSlots.take(), instanceSlot: this.instanceSlots.take(), mask: version.merge.mask, placed: null, dissolving: false, replaces, replacedBy: null };
+        this.groups.set(id, group);
+        this.groupRecords.set(group.instanceSlot, id);
+        const state = this.newMeshSlot(key, id, version.merge.geometry, version.merge.sourceInstances.length);
+        state.merge = version;
+        this.meshes.set(key, state);
+        this.gpuTopLevel?.setMeshBounds(group.tableSlot, state.bounds);
+        this.newMeshes.push(key);
+        this.dirtyInstances.add(group.instanceSlot);
+        return group;
+    }
+
+    /**
+     * The combination policy (merging after the first update): statics that
+     * arrive later merge into new groups of their own, one per mask per
+     * update, so a scene that streams in never rebuilds a big group for a
+     * few new triangles. Small groups are then combined on a budget, by size
+     * tier (tier `floor(log4(triangles))`): when {@link GROUP_FAN_IN} settled
+     * groups of one mask share a tier, they are combined into one group of
+     * the next tier, built as a new group, and placed in the update that
+     * removes them (rays see them until then, it then). One combination is in
+     * flight at a time. Each triangle is rebuilt once per tier it climbs, so
+     * a stream of T triangles costs O(T log T) rebuilt triangles in all, and
+     * a mask keeps at most 3 groups per tier. A settled group: its current
+     * version placed, no build or tree of it pending, no member leaving.
+     * Indexed scenes keep each group within `MAX_MERGED_SOURCES` sources.
+     */
+    private combineGroups(): void {
+        for (const group of this.groups.values()) if (group.replaces.length > 0) return;
+        const tiers = new Map<string, MergedGroup[]>();
+        for (const group of this.groups.values()) {
+            if (!this.settled(group)) continue;
+            const triangles = group.placed!.merge.sourceInstances.length;
+            const key = `${group.mask}/${Math.floor(Math.log2(Math.max(1, triangles)) / 2)}`;
+            tiers.set(key, [...(tiers.get(key) ?? []), group]);
+        }
+        for (const groups of tiers.values()) {
+            if (groups.length < GROUP_FAN_IN) continue;
+            const parts = groups.slice(0, GROUP_FAN_IN);
+            const triangles = parts.reduce((total, group) => total + group.placed!.merge.sourceInstances.length, 0);
+            const sources = parts.reduce((total, group) => total + group.placed!.merge.sources.length, 0);
+            if (triangles > MAX_REFERENCE_INDEX || (this.indexed && sources > MAX_MERGED_SOURCES)) continue;
+            const merge = combineStaticGroups(parts.map((group) => ({ group: group.placed!.merge })))!;
+            const combined = this.newGroup({ merge, keys: parts.flatMap((group) => group.placed!.keys) }, parts.map((group) => group.id));
+            for (const group of parts) group.replacedBy = combined.id;
+            return;
+        }
+    }
+
+    /** A group that can be combined: its current version placed, nothing of it building or waiting, no member leaving, not combined already. */
+    private settled(group: MergedGroup): boolean {
+        if (group.dissolving || group.replacedBy !== null || group.replaces.length > 0 || this.regroupAsked.has(group.id)) return false;
+        const state = this.meshes.get(groupKey(group.id))!;
+        if (!this.hasCurrentTree(state) || group.placed !== state.merge || state.gpu === 'building' || state.tinybvh === 'building') return false;
+        if (this.arrived.some((tree) => tree.slot === state.slot)) return false;
+        return group.placed!.keys.every((key) => !this.members.get(key)?.leaving);
+    }
+
+    /** A combination in flight is dropped (a member of a group it takes in is leaving): its mesh and record go, and the groups stay. */
+    private cancelCombination(group: MergedGroup): void {
+        for (const id of group.replaces) {
+            const replaced = this.groups.get(id);
+            if (replaced) replaced.replacedBy = null;
+        }
+        group.replaces = [];
+        this.removeGroup(group);
     }
 
     /**
@@ -2624,6 +2732,9 @@ export class SceneTrees {
         if (member.leaving === 'removed' || member.leaving === reason) return;
         member.leaving = reason;
         if (reason === 'changed') this.unmergeAway(member.mesh);
+        // A combination that would take its group in is dropped: the group's own next version goes first.
+        const replacedBy = this.groups.get(member.group)?.replacedBy;
+        if (replacedBy !== undefined && replacedBy !== null) this.cancelCombination(this.groups.get(replacedBy)!);
         if (!this.instanceSource) this.dirtyInstances.add(member.key);
         this.regroupAsked.add(member.group);
         this.cpuTopLevelStale = true;
@@ -2700,6 +2811,9 @@ export class SceneTrees {
      */
     private groupTreeWaits(state: MeshSlot, placedNow: ReadonlySet<number>): boolean {
         if (this.placed.get(state.slot)?.generation === state.generation) return false;
+        // A combination's first tree: its record must be in the shape rays use, as the groups it replaces go then.
+        const group = this.groups.get(state.group)!;
+        if (group.replaces.length > 0 && this.gpuTopLevel && !this.gpuTopLevel.inShape(group.instanceSlot, 'own')) return true;
         const keys = new Set(state.merge!.keys);
         for (const member of this.membersOf(state.group)) {
             if (!keys.has(member.key) && !this.leaverReady(member, placedNow)) return true;
@@ -4137,6 +4251,19 @@ export class SceneTrees {
         const keys = new Set(version.keys);
         for (const member of this.membersOf(group.id)) if (!keys.has(member.key)) this.finishLeave(member);
         if (group.placed) this.regroups++;
+        if (group.replaces.length > 0) {
+            // A combination's switch: its members are its own from now, and the groups it took in go after the placements.
+            for (const key of version.keys) {
+                const member = this.members.get(key);
+                if (member) member.group = group.id;
+            }
+            for (const id of group.replaces) {
+                const replaced = this.groups.get(id);
+                if (replaced) this.replacedGroups.push(replaced);
+            }
+            group.replaces = [];
+            this.combined++;
+        }
         group.placed = version;
         if (version.keys.some((key) => this.members.get(key)?.leaving)) this.regroupAsked.add(group.id);
     }
@@ -4287,6 +4414,8 @@ export class SceneTrees {
         }
         this.device.queue.writeBuffer(this.cpuTopLevel, 0, topLevel.buffer);
         this.cpuTopLevelInstanceCount = topLevel.instanceCount;
+        // The source's reported changes are taken (the merge looks at a set change only in the update that reports it).
+        this.sourceChanges = { moved: false, setChanged: false };
         return false;
     }
 

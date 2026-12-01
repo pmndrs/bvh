@@ -19,7 +19,7 @@ only instances added with `static: true` are candidates. A scene that marks noth
 const trees = await SceneTrees.create(device); // mergeStaticInstances is on by default
 room.forEach((geometry, index) => {
     const mesh = trees.addMesh(geometry);
-    // static: never moves. Merged at the first update when its mesh has no other instance.
+    // static: never moves. Merged at the update that starts its mesh's builds, when the mesh has no other instance.
     trees.addInstance({ mesh, objectToWorld: matrices[index], static: true });
 });
 ```
@@ -27,10 +27,30 @@ room.forEach((geometry, index) => {
 ## What merges
 
 An instance with `static: true`, whose mesh no other instance uses, with an invertible transform, visible and
-contributing to GI, added before the first update. Merged instances are grouped by mask; each group becomes one mesh
-with one identity-transform instance. Everything else stays a normal instance in the same top level.
+contributing to GI, added no later than the update that starts its mesh's builds (the first update, for a scene loaded
+before it). Merged instances are grouped by mask; each group becomes one mesh with one identity-transform instance.
+Everything else stays a normal instance in the same top level.
 
-Meshes used more than once never merge: copying them would cost memory per copy.
+Meshes used more than once never merge: copying them would cost memory per copy. An instance of a mesh that already
+has (or had) a tree never merges: it may have been traced on its own already, and merging it would hide it until its
+group's tree came.
+
+## Scenes that stream in
+
+Statics that arrive after the first update merge too, into **new groups of their own** (one per mask per update),
+never into a group that is already built: a scene that streams in never rebuilds a big group for a few new triangles.
+Until its group's first tree is placed, a new static is not traced, as a new instance waits for its mesh's first tree.
+
+Many small groups overlap as many small instances do, so they are **combined on a budget**: when
+`MERGED_GROUP_FAN_IN` (4) settled groups of one mask fall in one size tier (`floor(log4(triangles))`), they are
+combined into one group of the next tier. The combination is built as a new group; rays see its members through the
+four groups until the update that places it, which removes them (on the GPU top level, once the shape holds its
+record). One combination is in flight at a time, and a member that leaves one of the four drops it.
+
+The cost: each triangle is rebuilt once per tier it climbs, so a stream of T triangles costs O(T log T) rebuilt
+triangles in all (16 statics of 8 triangles: 5 combinations, 256 triangles rebuilt), and a mask keeps at most 3 groups
+per tier. The first update's groups are never rebuilt for late statics. `counts.groupsCombined` counts the
+combinations.
 
 ## Hits stay exact
 
@@ -100,8 +120,9 @@ pick the ones that merge: a slot whose mesh no other slot of the snapshot uses, 
 ```ts
 // Your snapshot marks the slots that never move: snapshot().static[i] = 1 (the other arrays as before).
 const trees = await SceneTrees.create(device, { instanceSource: source, mergeStaticInstances: true });
-// The first update merges the static slots its snapshot holds (say the set changed, as for any new slot).
-trees.update(firstFrame, { instanceSetChanged: true });
+// An update that reports new slots merges the static ones whose meshes start building in it. Static slots
+// you changed in your table since the last update (moved, hidden, another mesh) leave their groups.
+trees.update(frame, { instanceSetChanged: true, instancesChanged: true, staticChanged: movedStatics });
 ```
 
 - **Nothing is read back and nothing more is submitted.** The merge reads the snapshot the update takes anyway (one per

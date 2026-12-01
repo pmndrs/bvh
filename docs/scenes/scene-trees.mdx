@@ -232,7 +232,7 @@ const trees = await SceneTrees.create(device, {
     gpuMaxBatchBytes: 256 * 1024 * 1024, // the build-peak cap (default); Infinity: one batch
     workers: { size: 4 }, // the tinybvh worker pool, or a pool of your own
     topLevel: 'auto', // the GPU top level with subgroups, the CPU one without (default)
-    mergeStaticInstances: true, // the default: static instances merge at the first update
+    mergeStaticInstances: true, // the default: static instances merge as their meshes start building
     triangleLeaves: 'records', // the default; or 'indexed' (16-byte triangles)
     nodeFormat: 'quantized', // the default; or 'f32' (64-byte nodes)
 });
@@ -247,7 +247,7 @@ const trees = await SceneTrees.create(device, {
 | `gpuMaxBatchBytes` | 256 MiB | [The build-peak cap](/builders/fallbacks-and-limits#the-build-peak-cap). `Infinity` turns it off. |
 | `workers` | a pool of its own | A `BvhWorkerPool` to share, or options for the one it makes (and disposes). The scene's own pool ends workers idle for 30 s (`SCENE_WORKER_IDLE_TIMEOUT_MS`) unless the options set `idleTimeoutMs`. |
 | `transferGeometry` | `false` | Move each mesh's arrays into the worker instead of copying them. |
-| `mergeStaticInstances` | `true` (`false` with an `instanceSource`) | [Merged static instances](/scenes/merged-static): instances added with `static: true` (or marked `static` in a source's snapshot) before the first update merge into world-space trees. Nothing else is touched. |
+| `mergeStaticInstances` | `true` (`false` with an `instanceSource`) | [Merged static instances](/scenes/merged-static): instances added with `static: true` (or marked `static` in a source's snapshot) merge into world-space trees at the update that starts their meshes' builds (later ones into new groups, combined on a budget). Nothing else is touched. |
 | `refine` | `false` | [GPU trees only](#gpu-trees-only): tinybvh builds just the meshes the GPU refuses, and the node buffer keeps no room for swaps. `true`: tinybvh builds every mesh too and its tree replaces the GPU's (the swap; the node buffer keeps an eighth more room for the swaps when GPU trees grow it). `holdRefinements: true` turns it on when it is left out. |
 | `holdRefinements` | `false` | tinybvh trees wait until `releaseRefinements()`, for tools that check a scene mid-swap. |
 | `gpuMaxDepth` | `GPU_TREE_MAX_DEPTH` (47) | Deeper trees are refused, keeping every tree within the walk's stack. |

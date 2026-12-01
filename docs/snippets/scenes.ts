@@ -177,7 +177,7 @@ export async function mergedStatic(device: GPUDevice, room: readonly MeshGeometr
     const trees = await SceneTrees.create(device); // mergeStaticInstances is on by default
     room.forEach((geometry, index) => {
         const mesh = trees.addMesh(geometry);
-        // static: never moves. Merged at the first update when its mesh has no other instance.
+        // static: never moves. Merged at the update that starts its mesh's builds, when the mesh has no other instance.
         trees.addInstance({ mesh, objectToWorld: matrices[index], static: true });
     });
     // #endregion
@@ -194,12 +194,13 @@ export function mergedLeave(trees: SceneTrees, statue: number, moved: Float32Arr
     // #endregion
 }
 
-export async function mergedSource(device: GPUDevice, source: GpuTopLevelInstanceSource, firstFrame: GPUCommandEncoder): Promise<SceneTrees> {
+export async function mergedSource(device: GPUDevice, source: GpuTopLevelInstanceSource, frame: GPUCommandEncoder, movedStatics: readonly number[]): Promise<SceneTrees> {
     // #region merged-source
     // Your snapshot marks the slots that never move: snapshot().static[i] = 1 (the other arrays as before).
     const trees = await SceneTrees.create(device, { instanceSource: source, mergeStaticInstances: true });
-    // The first update merges the static slots its snapshot holds (say the set changed, as for any new slot).
-    trees.update(firstFrame, { instanceSetChanged: true });
+    // An update that reports new slots merges the static ones whose meshes start building in it. Static slots
+    // you changed in your table since the last update (moved, hidden, another mesh) leave their groups.
+    trees.update(frame, { instanceSetChanged: true, instancesChanged: true, staticChanged: movedStatics });
     // #endregion
     return trees;
 }
@@ -264,7 +265,7 @@ export async function options(device: GPUDevice): Promise<SceneTrees> {
         gpuMaxBatchBytes: 256 * 1024 * 1024, // the build-peak cap (default); Infinity: one batch
         workers: { size: 4 }, // the tinybvh worker pool, or a pool of your own
         topLevel: 'auto', // the GPU top level with subgroups, the CPU one without (default)
-        mergeStaticInstances: true, // the default: static instances merge at the first update
+        mergeStaticInstances: true, // the default: static instances merge as their meshes start building
         triangleLeaves: 'records', // the default; or 'indexed' (16-byte triangles)
         nodeFormat: 'quantized', // the default; or 'f32' (64-byte nodes)
     });
