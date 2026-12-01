@@ -680,9 +680,10 @@ export class GpuTopLevel {
     private mergedSourceWords: Uint32Array<ArrayBuffer> = new Uint32Array(4);
     private mergedSources: GPUBuffer | null = null;
     private mergedSourcesDirty = false;
-    /** Record keys of the shape in use (and of the arrived one, once asked: {@link inShape}). */
+    /** Record keys of the shape in use ({@link inShape}). */
     private shapeKeys = new Set<number>();
-    private arrivedKeys: Set<number> | null = null;
+    /** A shape was swapped in by {@link swapArrivedShape} since the last update: that update records the refit. */
+    private swappedSinceUpdate = false;
     /** Group 0's layout with an instance source (the pipeline's layout is explicit then). */
     private readonly gatherSourceLayout: GPUBindGroupLayout | null;
     private instanceWords: Uint32Array<ArrayBuffer>;
@@ -959,20 +960,41 @@ export class GpuTopLevel {
     }
 
     /**
-     * Whether the shape rays use after the next `update` holds a record for
-     * `slot`: the shape that has arrived (swapped in at that update), or else
-     * the one in use. `table` says which slots: `'own'` (this class's table,
-     * the default) or `'source'` (an instance source's). A record in the shape
-     * is traced as soon as its instance and mesh are, with no new shape.
+     * Whether the shape in use holds a record for `slot`. A shape that has
+     * arrived counts only once it is swapped in (by `update`, or before it by
+     * {@link swapArrivedShape}): its swap can still fail. `table` says which
+     * slots: `'own'` (this class's table, the default) or `'source'` (an
+     * instance source's). A record in the shape is traced as soon as its
+     * instance and mesh are, with no new shape.
      */
     inShape(slot: number, table: 'own' | 'source' = 'own'): boolean {
         const key = this.mergedRecords ? slot * 2 + (table === 'own' ? 1 : 0) : slot;
         if (!this.mergedRecords && (table === 'source') !== (this.instanceSource !== null)) return false;
-        if (this.arrived) {
-            this.arrivedKeys ??= new Set(this.arrived.shape.recordSlots);
-            return this.arrivedKeys.has(key);
-        }
         return this.shapeKeys.has(key);
+    }
+
+    /**
+     * Swaps in a shape that has arrived now rather than at the next `update`,
+     * which then records the refit it needs (`SceneTrees` calls it at the start
+     * of its update, so what it decides from {@link inShape} holds for the
+     * update). Returns the failure, with the shape dropped and the old one in
+     * use, or null. `deepestMesh` as in `update`.
+     */
+    swapArrivedShape(deepestMesh: number): unknown {
+        this.checkLive();
+        if (!this.arrived) return null;
+        const arrived = this.arrived;
+        this.arrived = null;
+        try {
+            this.swap(arrived, deepestMesh);
+            this.swappedSinceUpdate = true;
+            return null;
+        } catch (error) {
+            // Tried once. A shape that can't be used (a limit, or too deep for the trace stack) is dropped: swap checks before
+            // writing anything, so the old shape stays whole and in use.
+            this.qualityRebuildsPaused = true;
+            return error;
+        }
     }
 
     /** Whether `slot` holds a merged static group's record. */
@@ -1032,19 +1054,10 @@ export class GpuTopLevel {
         }
         let failure: unknown = this.buildFailure;
         this.buildFailure = null;
-        if (this.arrived) {
-            // Tried once. A shape that can't be used (a limit, or too deep for the trace stack) is dropped:
-            // swap checks before writing anything, so the old shape stays whole and in use.
-            const arrived = this.arrived;
-            this.arrived = null;
-            this.arrivedKeys = null;
-            try {
-                this.swap(arrived, frame.deepestMesh);
-                changed = true;
-            } catch (error) {
-                failure ??= error;
-                this.qualityRebuildsPaused = true;
-            }
+        failure ??= this.swapArrivedShape(frame.deepestMesh);
+        if (this.swappedSinceUpdate) {
+            this.swappedSinceUpdate = false;
+            changed = true;
         }
         this.writeGatherParams();
         try {
@@ -1238,7 +1251,6 @@ export class GpuTopLevel {
             if (mode === 'check') this.latestRelativeCost = result.relativeCost;
             if (result.shape) {
                 this.arrived = { shape: result.shape, generation };
-                this.arrivedKeys = null;
                 this.counters.lastBuildMs = result.workerMs;
                 if (mode === 'check') this.counters.qualityRebuilds++;
             }

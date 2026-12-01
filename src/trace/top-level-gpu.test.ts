@@ -515,7 +515,10 @@ describe('the GPU top level with an instance source and records of its own (merg
         expect(top.inShape(0, 'own')).toBe(false);
         frame({ instanceSetChanged: true });
         await top.whenIdle();
-        // The arrived shape counts before it is swapped in: the next update uses it.
+        // Only the shape in use counts: an arrived shape once it is swapped in (here by swapArrivedShape, as SceneTrees
+        // does at the start of its update), never before, since its swap can still fail.
+        expect(top.inShape(0, 'own')).toBe(false);
+        expect(top.swapArrivedShape(1)).toBeNull();
         expect([top.inShape(0, 'source'), top.inShape(1, 'source'), top.inShape(0, 'own'), top.inShape(1, 'own'), top.inShape(2, 'source')]).toEqual([true, true, true, false, false]);
         frame();
         expect(top.instanceCount).toBe(3);
@@ -559,6 +562,13 @@ describe('the GPU top level with an instance source and records of its own (merg
         top.setSourceSlotMerged(1000, true);
         expect(top.isSourceSlotMerged(1000)).toBe(true);
         expect(gathers(frame())).toBe(1);
+        // An arrived shape whose swap fails (too deep for the trace stack with these meshes) is dropped: its records never count.
+        top.setInstance(1, { meshSlot: 1, instanceIndex: 0, objectToWorld: IDENTITY_TRANSFORM, merged: true });
+        frame();
+        await top.whenIdle();
+        expect(top.inShape(1, 'own')).toBe(false);
+        expect(top.swapArrivedShape(1000)).toBeInstanceOf(RangeError);
+        expect(top.inShape(1, 'own')).toBe(false);
         top.dispose();
         expect(gpu.buffers.filter((buffer) => buffer.label.includes('top level')).every((buffer) => buffer.destroyed)).toBe(true);
 

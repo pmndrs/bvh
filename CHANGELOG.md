@@ -51,7 +51,8 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
   slot (`GpuTopLevel.setSourceSlotMerged`), so a merged instance is never traced twice. No readback and no extra
   submit: the merge reads the snapshot the update takes anyway, shared with the shape build. The gather of a top
   level without `mergedRecords` is the same WGSL text as before. `GpuTopLevel.inShape(slot, table)` says whether the
-  shape rays use after the next update holds a record. `StaticMergeSource` gains `firstVertex` and `vertexCount`.
+  shape in use holds a record (an arrived shape counts once swapped in), and `GpuTopLevel.swapArrivedShape` swaps an
+  arrived shape in before the update (SceneTrees does, at the start of its update). `StaticMergeSource` gains `firstVertex` and `vertexCount`.
 - **A merged group's mesh-table entry gives way to a chosen handle**: `addMesh(geometry, { handle })` with a handle a
   merged group's entry holds moves the entry to a free slot (at the next update) instead of refusing the handle.
   Merged groups' meshes are no longer mesh handles (`groupStatus`, `mergedGroups` and events' `group` name them).

@@ -2452,6 +2452,9 @@ export class SceneTrees {
             failure ??= this.buildFailure;
             this.buildFailure = null;
         }
+        // A top-level shape that has arrived is swapped in now, so the switch gates below (inShape) see the shape this update's
+        // refit uses: a shape whose swap fails is dropped, and nothing is switched against it.
+        if (this.gpuTopLevel) failure ??= this.gpuTopLevel.swapArrivedShape(this.deepestPlacedMesh());
         const arrived = this.takeArrived();
         if (arrived.length > 0) {
             try {
