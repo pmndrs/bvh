@@ -15,7 +15,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFakeGpu, type FakeBuffer, type FakeGpu } from '../../tests/support/fake-gpu.ts';
-import { HeldPool, settle } from '../../tests/support/held-pool.ts';
+import { HeldPool } from '../../tests/support/held-pool.ts';
 import { tracedOnce } from '../../tests/support/record-check.ts';
 import { HOST_INSTANCE_SOURCE_STAND_IN, HostInstanceTable } from '../../tests/support/host-instance-table.ts';
 import { SCENE_KERNELS } from '../../tests/support/scene-stand-ins.ts';
@@ -134,8 +134,15 @@ function withFlags(geometry: MeshGeometry): MeshGeometry {
     const triangles = (geometry.indices?.length ?? geometry.positions.length / 3) / 3;
     return { positions: geometry.positions.slice(), indices: geometry.indices?.slice() ?? null, triangleFlags: Uint32Array.from({ length: triangles }, (_, triangle) => triangle % 2) };
 }
-/** A promise that must settle within a second: a waiter that needs an update nobody makes would hang. */
-const withinTime = <T>(promise: Promise<T>) => Promise.race([promise, new Promise<T>((_, reject) => setTimeout(() => reject(new Error('still waiting after 1 s')), 1000))]);
+/** A waiter that needs no update: it has resolved once the pool has answered every build (one that needs an update nobody makes would not). */
+async function resolvesWithoutUpdate(pool: HeldPool, waiter: Promise<void>): Promise<void> {
+    let resolved = false;
+    void waiter.then(() => {
+        resolved = true;
+    });
+    await pool.answered();
+    expect(resolved).toBe(true);
+}
 const moveOf = (seed: number): Mat4 => randomAffine(createRandom(seed), { extent: 4 });
 
 describe('merged static instances leave their groups', () => {
@@ -154,7 +161,7 @@ describe('merged static instances leave their groups', () => {
             expect(scene.instanceStatus(handles[0])).toEqual({ mergedInto: 0, leaving: 'changed' });
             frame();
             expect(await disagreements(scene, instances)).toEqual([]);
-            await settle();
+            await pool.answered();
             expect(pool.waiting).toBe(1);
             // The group's tree without it has arrived; its mesh's tree is still coming: the group's tree waits.
             frame();
@@ -184,7 +191,7 @@ describe('merged static instances leave their groups', () => {
         pool.holds = isGroupGeometry;
         scene.setTransform(handles[1], moved[1].objectToWorld);
         frame();
-        await settle();
+        await pool.answered();
         frame();
         expect(scene.meshStatus(1).builtBy).toBe('tinybvh');
         // Its mesh has a tree now, but rays still see it only where it merged.
@@ -207,7 +214,7 @@ describe('merged static instances leave their groups', () => {
         expect(scene.instanceStatus(handles[1]).leaving).toBe('changed');
         expect(scene.instanceStatus(handles[0]).leaving).toBe('removed');
         frame();
-        await settle();
+        await pool.answered();
         frame();
         // Still merged (mesh 2's tree is held): rays see all four as they merged, the removed one too.
         expect(scene.counts.mergedGroups).toBe(1);
@@ -224,8 +231,8 @@ describe('merged static instances leave their groups', () => {
         expect(await disagreements(scene, now, masked)).toEqual([]);
         // The removed one's mesh (merged away) keeps no tree and starts no build: the waiters need no other update.
         expect(scene.meshStatus(0)).toMatchObject({ mergedInto: null, builtBy: null });
-        await withinTime(scene.whenRefined());
-        await withinTime(scene.whenBuilt());
+        await resolvesWithoutUpdate(pool, scene.whenRefined());
+        await resolvesWithoutUpdate(pool, scene.whenBuilt());
         // The removed one's handle is free again; its mesh builds when an instance uses it again.
         expect(scene.addInstance({ mesh: 4, objectToWorld: moveOf(73) })).toBe(handles[0]);
         const again = { ...instances[0], objectToWorld: moveOf(78) };
@@ -347,7 +354,7 @@ describe('merged static instances leave their groups', () => {
         scene.setTransform(handles[1], moveOf(89));
         frame();
         for (let round = 0; round < 4; round++) {
-            await settle();
+            await pool.answered();
             tryFrame();
         }
         // Both attempts failed: the group keeps its placed tree, and rays see instance 1 where it merged.
@@ -356,7 +363,7 @@ describe('merged static instances leave their groups', () => {
         expect(scene.instanceStatus(handles[1]).leaving).toBe('changed');
         expect(await disagreements(scene, instances)).toEqual([]);
         expect(warnings.filter((warning) => /merged group 0's next version/.test(warning))).toHaveLength(1);
-        await withinTime(scene.whenBuilt());
+        await resolvesWithoutUpdate(pool, scene.whenBuilt());
         // Builds work again; instance 2 leaves too: a new attempt, without both.
         pool.fails = () => false;
         const moved = instances.map((instance, index) => (index === 1 ? { ...instance, objectToWorld: moveOf(89) } : index === 2 ? { ...instance, objectToWorld: moveOf(90) } : instance));
@@ -375,7 +382,7 @@ describe('merged static instances leave their groups', () => {
         pool.fails = (geometry) => geometry === GEOMETRIES[3];
         scene.setTransform(handles[3], moveOf(91));
         frame();
-        await settle();
+        await pool.answered();
         expect(() => frame()).toThrow(/tinybvh/);
         await scene.whenBuilt();
         frame();
@@ -392,7 +399,7 @@ describe('merged static instances leave their groups', () => {
         pool.holds = isGroupGeometry;
         scene.setTransform(handles[1], moved[1].objectToWorld);
         frame();
-        await settle();
+        await pool.answered();
         frame();
         // Its record is in the shape now, empty (instance index only), and the group's tree is the old one.
         expect(top.inShape(handles[1])).toBe(true);
@@ -483,7 +490,7 @@ describe('merged static instances leave their groups, through an instance source
         pool.holds = isGroupGeometry;
         frame({ instancesChanged: true, staticChanged: [0] });
         expect(scene.instanceStatus(0)).toEqual({ mergedInto: 0, leaving: 'changed' });
-        await settle();
+        await pool.answered();
         frame();
         expect(scene.meshStatus(0).builtBy).toBe('tinybvh');
         // The slot's mesh has a tree now, and the host's entry is live: the merged bit keeps its record empty (not traced twice).
@@ -512,7 +519,7 @@ describe('merged static instances leave their groups, through an instance source
         pool.holds = (geometry) => geometry === GEOMETRIES[2];
         frame({ instancesChanged: true, staticChanged: [2] });
         expect(await disagreements(scene, instances)).toEqual([]);
-        await settle();
+        await pool.answered();
         frame();
         expect(await disagreements(scene, instances)).toEqual([]);
         pool.release();
@@ -549,7 +556,7 @@ describe('merged static instances leave their groups, through an instance source
         pool.holds = (geometry) => geometry === copy;
         host.write(0, { ...instances[0], meshSlot: 7 }, true);
         frame({ instancesChanged: true, staticChanged: [0] });
-        await settle();
+        await pool.answered();
         frame();
         frame();
         // Its new mesh's tree is held: rays still see slot 0 where it merged (not missing), and its old mesh built nothing.

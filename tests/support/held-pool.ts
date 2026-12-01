@@ -10,6 +10,10 @@
  * detached from the caller, and a view of part of a buffer is copied. The
  * inline pool builds in place and detaches nothing, which hides bugs where the
  * scene keeps reading an array it gave away. `transfers: false` builds in place.
+ *
+ * {@link HeldPool.answered} waits until every build not held has answered and
+ * the scene has taken its answer: tests order trees by what the pool holds,
+ * never by how long a build takes.
  */
 
 import type { MeshBvh, MeshBvhBuildOptions, MeshGeometry } from '../../src/trace/mesh-bvh.ts';
@@ -33,6 +37,8 @@ export class HeldPool implements BvhWorkerPool {
     /** Every geometry asked for, in order (a merged group's is the scene's own world-space geometry). */
     readonly asked: MeshGeometry[] = [];
     private readonly held: { readonly geometry: MeshGeometry; readonly release: () => void }[] = [];
+    /** Builds asked and not yet answered, each with whether it is still held. */
+    private readonly pending = new Map<Promise<MeshBvh>, { held: boolean }>();
 
     /** `transfers`: move input arrays as the real pool's workers do (the default). */
     constructor(private readonly transfers = true) {}
@@ -68,8 +74,38 @@ export class HeldPool implements BvhWorkerPool {
         const failing = this.fails(geometry);
         const result = failing ? Promise.reject(new Error('tinybvh failed (a test pool)')) : this.inner.build(posted, options, { ...request, transferInput: false });
         if (failing) result.catch(() => {});
-        if (!this.holds(geometry)) return result;
-        return new Promise<void>((release) => this.held.push({ geometry, release })).then(() => result);
+        const state = { held: this.holds(geometry) };
+        const answer = state.held
+            ? new Promise<void>((release) =>
+                  this.held.push({
+                      geometry,
+                      release: () => {
+                          state.held = false;
+                          release();
+                      },
+                  }),
+              ).then(() => result)
+            : result;
+        this.pending.set(answer, state);
+        const done = () => void this.pending.delete(answer);
+        answer.then(done, done);
+        return answer;
+    }
+
+    /**
+     * Resolves once every build not held (asked so far, or asked by what those
+     * answers start) has answered, and the scene has run its handlers for them.
+     * The scene's handler on a build's promise was attached when it asked, so it
+     * runs before this one; a turn of the event loop then lets any promise chain
+     * it started finish. No timer: the order comes from the pool alone.
+     */
+    async answered(): Promise<void> {
+        for (;;) {
+            const answering = [...this.pending].filter(([, state]) => !state.held).map(([answer]) => answer);
+            await Promise.allSettled(answering);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            if (![...this.pending.values()].some((state) => !state.held)) return;
+        }
     }
 
     /** Lets every held build answer, and holds none from now on. */
