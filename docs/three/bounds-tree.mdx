@@ -74,8 +74,12 @@ tree.shapecast({
 });
 ```
 
-**Queries read the tree's triangles**, not the geometry's current positions. After editing positions, call `refit()`
-first (three-mesh-bvh reads the geometry, so it sees edits straight away).
+**The tree reads corners from the geometry's position array**, as three-mesh-bvh does, and keeps 16 bytes per triangle
+of its own. Its boxes are from the last build or `refit()`, so after editing positions call `refit()` before querying
+the tree directly (`acceleratedRaycast` falls back to three's raycast in between). Pass `corners: 'records'` for a
+tree that keeps its own 48-byte copy of each triangle: it goes on answering for the positions it was built from until
+`refit()`, at three times the triangle bytes ([Memory](/performance/memory#on-the-cpu)). The answers are the same bit
+for bit either way.
 
 ## Build options
 
@@ -92,6 +96,7 @@ options:
 | `onProgress` | Called with 0 before the build and 1 after it: tinybvh builds in one call. |
 | `verbose`, `useSharedArrayBuffer` | Accepted and ignored. |
 | `range` | Throws: the tree holds every triangle, and raycasts follow the draw range. |
+| `corners` (ours) | `'positions'` (default for a tree built here): corners read from the geometry's positions. `'records'`: a 48-byte copy per triangle. A `layout` or file keeps the format it is in unless this is set. |
 | `builder`, `layout`, `snapshot` (ours) | A tinybvh builder to use; a tree already built for this geometry; the geometry's versions when that build started (`snapshotGeometry`). |
 
 `buildOptionsFromThreeMeshBvh(options)` gives the core options these map to.
@@ -104,9 +109,9 @@ Two formats, one call to read either:
   `deserializeBoundsTree(bytes, geometry)` reads them. `MeshBVH.deserialize(bytes, geometry)` reads them too for now,
   but that may be removed in a later version, so use `deserializeBoundsTree` for our bytes. These are what the GPU
   uploads, so a baked tree loads with no build. See [Serialization and baking](/serialization/serialization-and-baking).
-  Either triangle format loads: an indexed file (or an indexed `layout`) stays indexed, 16 bytes per triangle, its
-  corners read from the geometry's own positions (`CpuMeshBvh`'s `corners: 'positions'`), with the same answers as the
-  records tree. It reads the positions live, so after editing them call `refit()` before querying the tree directly.
+  A tree built here writes an indexed file (16 bytes per triangle, no corners), which loads with the same geometry;
+  one made with `corners: 'records'` writes records, which hold their corners. Either loads and stays in its format
+  unless `corners` is passed to the load.
 - **three-mesh-bvh's:** `MeshBVH.serialize(tree)` gives its `SerializedBVH` (`{ version, roots, index, indirectBuffer }`),
   which three-mesh-bvh's `MeshBVH.deserialize` reads, and `MeshBVH.deserialize(data, geometry)` reads one written by
   three-mesh-bvh. Use it to swap a library in or out without rebuilding stored trees.

@@ -5,6 +5,18 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **`/three` trees read the geometry's positions**: `computeBoundsTree`, `new BvhBoundsTree` / `MeshBVH`,
+  `GenerateMeshBvhWorker.generate` and `MeshBVH.deserialize` of three-mesh-bvh's data now build trees with
+  `corners: 'positions'`: 16 bytes per triangle instead of a 48-byte copy of its corners (Sponza 284.4 MiB instead of
+  459.7), refits 0.7-0.95x the time, the same answers bit for bit. **Behaviour change:** like three-mesh-bvh, the tree
+  reads corners live, so after editing positions call `refit()` before querying the tree directly
+  (`acceleratedRaycast` already falls back to three's raycast until then); and `boundsTree.serialize()` writes an
+  indexed file, which loads with the same geometry. Pass `corners: 'records'` for the old tree. A `layout` or one of
+  our files keeps the format it is in. The core `CpuMeshBvh` default is unchanged.
+- **CPU raycasts on a mesh tree allocate nothing per ray**: `CpuMeshBvh.raycast`, `raycastFirst`, `intersectRay` and
+  everything on them (`/three`'s `acceleratedRaycast`, `rayCrossings`, `isPointInside`) run the same walk written out
+  for one mesh (`src/query/mesh-ray-walk.ts`). The same hits bit for bit; closest hits 2.2-2.6x the old rate on a 100k
+  knot (Apple M5, one process). `createCpuTracer` and `CpuSceneBvh` are unchanged.
 - **No node room for swaps that never come**: with `refine: false` a GPU tree is final, so the node buffer no longer
   grows by an extra eighth for tinybvh's swaps when GPU trees make it grow.
 - **`SceneTrees.topLevelCounters`**: the GPU top level's counters (shapes built, quality checks and rebuilds, last

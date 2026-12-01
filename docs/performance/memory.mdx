@@ -48,23 +48,30 @@ Measured and not taken (Apple M5, `compare/gpu`, 2026-11-30, indicative; the RTX
 | Leaves of up to 8 | about 60 MiB of the 92.6 MiB of nodes | 0.93-0.95x on the furnished room; not timed on Sponza |
 | A 40-byte record (nine corner floats and one word of index and flags, read as scalars) | 43.8 MiB (12%) | 0.93-0.96x |
 
-### On the CPU: 9x by default, 5.6x sharing positions
+### On the CPU
 
 `CpuMeshBvh`, bytes beyond the app's geometry (`compare:node`, i9-11900H run; the knot and the room give the same
 ratios):
 
 | Sponza | MiB | Against theirs (SAH) |
 | --- | ---: | ---: |
-| **Ours**, records (the `CpuMeshBvh` default) | 459.7 | 9.1x |
-| Ours, `corners: 'positions'` (what `/three`'s `BvhBoundsTree` keeps for indexed geometry) | 284.4 | 5.6x |
+| **Ours**, `corners: 'positions'` (what `/three`'s `computeBoundsTree` builds) | 284.4 | 5.6x |
+| Ours, records (the core `CpuMeshBvh` default) | 459.7 | 9.1x |
 | three-mesh-bvh, CENTER / SAH | 51.5 / 50.6 | |
 
-A CPU tree is the GPU layout as the builders write it: 64-byte `f32` nodes and 48-byte records. That is what lets one
-tree be queried on the CPU, uploaded and saved without a conversion, but it is not sized for CPU queries: the corner
-copy buys no measured query speed there (`corners: 'positions'` answers the same, bit for bit, at 0.91-1.06x the rate),
-and the CPU tree does not use the 32-byte nodes the GPU scenes default to. three-mesh-bvh reuses the app's positions,
-reorders its index in place and keeps one 32-byte box per 3.5 triangles. A static scene traced on the GPU keeps no CPU
-tree, so this is the cost of the CPU query API only.
+Where the 5.6x goes, in bytes per triangle of Sponza (51.9 against 9.2):
+
+| Part | Ours | three-mesh-bvh | Why ours is this size |
+| --- | ---: | ---: | --- |
+| Nodes | 33.8 (a 64-byte node holding two child boxes, 0.53 nodes per triangle) | 9.2 (a 32-byte node holding one box, 0.29 per triangle) | tinybvh's SAH stops at about 2 triangles per leaf, theirs at about 7, so we keep 3.6 times the boxes, at the same 32 bytes a box. The small leaves are what the tree's lower SAH cost and ray rates come from. A box stored as six `f32` planes plus a child reference is the builders' node as written, so a CPU tree can be uploaded or saved without a conversion; the 32-byte quantized node GPU scenes use would halve this (about 3.8x theirs in all) and is the next thing to try, at a decode per node visited. |
+| Triangles | 16 (three vertex indices and the original triangle's index) | 0 (it reorders the app's index in place) | The geometry is never reordered, so a hit names the triangle the app knows and the index buffer stays the app's. |
+| Parents | 2.1 (4 bytes per node) | 0 | The layout check and the refit's node order read them, as the GPU refit does after an upload. |
+
+With `corners: 'records'` (the core `CpuMeshBvh` default, for trees that may have no geometry to read: a file, a GPU
+build read back) each triangle is 48 bytes instead of 16, a copy of its corners. The copy buys no CPU query speed
+(`corners: 'positions'` answers the same, bit for bit, at 0.91-1.06x the rate); it buys a tree that needs no geometry
+and is unaffected by edits until `refit()`. A static scene traced on the GPU keeps no CPU tree, so all of this is the
+cost of the CPU query API only.
 
 ### Scene accounting
 
@@ -134,7 +141,7 @@ refit needs the copy). `gpuQuantizeOnEmit: false` brings back the quantize pass.
   with no copy: 32 bytes less per triangle (175.3 MiB less for all of Sponza's 5.74M triangles; the furnished room's
   tree 21.0 to 12.4 MB). Same answers bit for bit; query times level with records within a loaded CPU's noise, refits
   0.76-0.95x the time (`bench/cpu-corners.ts`, indicative). The source must stay alive and unchanged between refits.
-  three's `BvhBoundsTree` keeps an indexed tree (a file or `layout`) this way; `computeBoundsTree` builds records.
+  three's `computeBoundsTree` builds its trees this way since 2026-12-01 (`corners: 'records'` there for the copy).
 - **`gpuTreeOutputs: 'adopt'`:** no copy at load, but the node buffer keeps one node per triangle: 613.6 MiB settled on
   Sponza against 470.0 (both `f32`), unless `trimWhenRefined` packs it afterwards (448.1). Every format adopts since 2026-11-14: a quantized scene adopts batches whose nodes
   H-PLOC wrote quantized (`'adopt'` turns on `gpuQuantizeOnEmit`), and an indexed scene's builds leave each mesh's

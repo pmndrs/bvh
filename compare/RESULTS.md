@@ -10,6 +10,31 @@ BVH_PAGE_QUERY='scene=sponza&full' pnpm examples:smoke --filter compare-gpu --js
 BVH_PAGE_QUERY='scene=sponza&full&nodeFormat=f32' pnpm examples:smoke --filter compare-gpu --gpu nvidia   # ours on f32 nodes (the default before 2026-11-13)
 ```
 
+## CPU ray walk and the three default (Apple M5, 2026-12-01)
+
+Two CPU changes, measured on the M5 only (Node 22). The i9 and Chrome tables below are from before both (WINDOWS-RUNBOOK section 16 asks for the re-run).
+
+**The ray walk.** `CpuMeshBvh`'s raycasts ran `createCpuTracer`, the readable port of the WGSL walk: arrays made per node, per triangle and per ray, two levels walked for one instance, and a normal and material worked out for a hit that returns neither. `src/query/mesh-ray-walk.ts` is the same walk written out for one mesh: the same operations in the same order, nothing allocated per ray. The hits are the reference's bit for bit (`src/query/mesh-ray-walk.test.ts`).
+
+Old against new in one process, the 100k knot, 4,096 rays per set, best of 7 rounds (a scratch script; the machine was at load average 7, so the ratios are the result, not the rates):
+
+| k rays/s, old → new | first, outside | first, inside | all, outside | all, inside |
+| --- | --- | --- | --- | --- |
+| records | 341 → 814 (2.39x) | 272 → 621 (2.28x) | 133 → 141 (1.06x) | 189 → 486 (2.58x) |
+| `corners: 'positions'` | 390 → 849 (2.18x) | 415 → 1,081 (2.61x) | 158 → 245 (1.55x) | 343 → 631 (1.84x) |
+
+`pnpm compare:node --quick --no-memory --no-scene` before and after (the same loaded machine, so each cell is our rate over three-mesh-bvh SAH's in the same run; above 1, ours is faster):
+
+| Ours over three-mesh-bvh SAH, before → after | first, outside | first, inside | all, outside | all, inside |
+| --- | --- | --- | --- | --- |
+| Knot | 1.06 → 1.97 | 1.65 → 2.55 | 1.30 → 1.88 | 1.31 → 1.95 |
+| Furnished room | 1.42 → 5.22 | 1.25 → 3.02 | 1.06 → 2.02 | 1.03 → 2.22 |
+| Sponza (after only; the 2026-11-13 M5 tables had 1.3-1.8 on closest hits) | 3.04 | 2.61 | 1.91 | 1.79 |
+
+Every answer agreed in both runs. These are quick runs under load: indicative, to be replaced by a full run on a quiet machine.
+
+**`/three` reads the geometry's positions.** `computeBoundsTree` (and `new MeshBVH`, the worker's `generate`, `MeshBVH.deserialize` of three-mesh-bvh's data) builds `corners: 'positions'` by default; `corners: 'records'` gives the old tree. So `/three`'s rows are the "`corners: 'positions'`" rows of every table here: Sponza 284.4 MiB (5.6x three-mesh-bvh's, was 9.1x), and refit in the same M5 runs at 0.66-0.80x the records tree's time on the knot and 0.72-0.96x on the room (three-mesh-bvh CENTER: 0.85-1.03x and 1.00-1.03x the records tree's). On Sponza: records 309 ms, positions 218 ms, three-mesh-bvh CENTER 199 ms and SAH 216 ms, so the default `/three` tree now refits within 10% of theirs on this machine (the i9 had it 1.6-1.9x behind).
+
 ## Browser workloads on the RTX 3060 Laptop, 2026-11-18
 
 Revision `f6517f8`, Windows, Chrome 157, Intel i9-11900H and NVIDIA Ampere. All three example pages used their full workloads.
@@ -92,7 +117,7 @@ Every refit agreed with ours on 512 rays (Babylon: 1 ray on Sponza, its test isn
 - **three-mesh-bvh, CPU refit:** 2.2-2.5x faster (CENTER) than our default records tree on every scene (knot 3.84 against 8.32 ms, Sponza 239 against 595 ms) and 1.6-1.9x faster than `corners: 'positions'` (Sponza 441 ms). The M5's "level on the knot and the room" did not hold on this CPU.
 - **Memory:** three-mesh-bvh holds 51.5 MiB beyond Sponza's geometry; ours 459.7 MiB with records (8.9x), 284.4 MiB with `corners: 'positions'` (5.5x). On the GPU, 355.5 MiB against 214.3 (1.7x).
 - **Rapier:** CPU closest-hit rays 1.10-1.25x our rate on all three scenes (on the M5: the knot from inside and the room); closest point on the knot a tie.
-- **three-mesh-bvh, CPU rays, on this machine:** SAH 1.14-1.47x our rate on the knot and the room, up to 1.19x on Sponza (above).
+- **three-mesh-bvh, CPU rays, on this machine:** SAH 1.14-1.47x our rate on the knot and the room, up to 1.19x on Sponza (above). Before the 2026-12-01 ray walk (top of this file); not measured here since.
 - **bvh.js:** scene builds 2.8-3.8x faster (0.26-0.36x our time) and box culling 1.49x at 10,000 objects. **`ObjectBVH`** updates 2.3x faster than our CPU top-level rebuild.
 
 

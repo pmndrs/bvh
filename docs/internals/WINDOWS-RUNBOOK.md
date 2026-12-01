@@ -408,3 +408,14 @@ and the same three `compare-gpu` runs on `main` for the before column, two runs 
 
 **Measured on the M5 and not built** (`docs/performance/memory.mdx`, "Measured and not taken"): larger leaves by collapsing subtrees (`?leaf=4`: 11% of Sponza's bytes for 0.92-0.96x closest hits), and a 40-byte triangle record read as scalars (12% for 0.93-0.96x; a throwaway patch, not kept).
 
+## 16. The CPU ray walk and `/three`'s shared positions. Apple M5, 2026-12-01; the i9 and Chrome still to run
+
+On `main` (CPU only, no walk change on the GPU, so nothing here gates anything). `CpuMeshBvh`'s raycasts run `src/query/mesh-ray-walk.ts`, and `/three` builds `corners: 'positions'` by default (`compare/RESULTS.md`, "CPU ray walk and the three default").
+
+The i9 rows this should move: three-mesh-bvh SAH at 1.14-1.47x our CPU ray rate on the knot and the room and Rapier at 1.10-1.25x (section "The Windows laptop re-run" of RESULTS), and Chrome's 60-69% of SAH on the knot (2026-11-18). To measure, with nothing else running:
+```
+pnpm compare:node --no-scene                       # the three meshes: rays, queries, refit, memory
+pnpm examples:dev                                  # then /compare/raycast/ in Chrome, knot, room and Sponza
+```
+Report the "CPU raycasts" tables and the refit column. The docs' CPU ray rows (`docs/performance/comparison.mdx`) are rewritten from this run, not before.
+
