@@ -1792,11 +1792,10 @@ export class SceneTrees {
         const vertices = this.appVerticesOf(geometry, options, deforming);
         const flags = deforming && this.deforming && (geometry.triangleFlags || geometry.triangleMaterials) ? packedTriangleFlags(geometry, triangleCount, where) : null;
 
-        // Checked: from here on nothing throws. A merged-away mesh's instance leaves its group (its triangles there are the old geometry's).
-        if (state.mergedInto !== null) {
-            for (const member of [...this.members.values()]) if (member.mesh === mesh) this.leave(member, 'changed');
-            state.mergedInto = null;
-        }
+        // Checked: from here on nothing throws. The mesh's merged instances leave their groups (their triangles there are the old
+        // geometry's), whether the mesh is still merged away or got a tree of its own again for another instance.
+        for (const member of [...this.members.values()]) if (member.mesh === mesh) this.leave(member, 'changed');
+        state.mergedInto = null;
         // The old version's builds are cancelled, or dropped by their generation when they come.
         state.abort?.abort();
         this.retirePositions(state);

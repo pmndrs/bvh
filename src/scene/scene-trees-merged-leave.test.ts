@@ -307,6 +307,28 @@ describe('merged static instances leave their groups', () => {
         scene.dispose();
     });
 
+    it('a merged-away mesh that took a new instance and is then reshaped: its merged instance leaves too, and both show the new shape', async () => {
+        const { scene, instances, handles, frame } = await ownScene();
+        // Mesh 0 gets an instance of its own (it builds a tree again; instance 0 stays merged), then new geometry.
+        const extra = { meshSlot: 0, instanceIndex: 498, objectToWorld: moveOf(87) };
+        scene.addInstance({ mesh: 0, objectToWorld: extra.objectToWorld, instanceIndex: 498 });
+        frame();
+        await scene.whenBuilt();
+        frame();
+        expect(scene.instanceStatus(handles[0]).mergedInto).toBe(0);
+        expect(await disagreements(scene, [...instances, extra])).toEqual([]);
+        scene.replaceMesh(0, GEOMETRIES[1]);
+        expect(scene.instanceStatus(handles[0]).leaving).toBe('changed');
+        frame();
+        await scene.whenBuilt();
+        frame();
+        // Mesh 0 now holds mesh 1's geometry: both instances of it trace that shape.
+        const reshaped = [...instances.map((instance, index) => (index === 0 ? { ...instance, meshSlot: 1 } : instance)), { ...extra, meshSlot: 1 }];
+        expect(scene.instanceStatus(handles[0]).mergedInto).toBeNull();
+        expect(await disagreements(scene, reshaped)).toEqual([]);
+        scene.dispose();
+    });
+
     it("GPU top level: the leaving instance's record waits in the shape, emptied; the switch writes it and the group's new tree with no new shape", async () => {
         const { pool, scene, instances, handles, frame } = await ownScene({ topLevel: 'auto' });
         const top = (scene as unknown as { gpuTopLevel: GpuTopLevel }).gpuTopLevel;
