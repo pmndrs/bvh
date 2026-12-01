@@ -4637,7 +4637,8 @@ export class SceneTrees {
     private mergeSnapshot(): GpuTopLevelInstanceSnapshot | null {
         try {
             const snapshot = this.sourceSnapshot();
-            checkInstanceSnapshot(snapshot, 'SceneTrees (merging static instances)');
+            const count = checkInstanceSnapshot(snapshot, 'SceneTrees (merging static instances)');
+            if (snapshot.static && snapshot.static.length !== count) throw new RangeError(`the snapshot has ${count} slots and ${snapshot.static.length} static marks`);
             this.snapshotFailureWarned = false;
             return snapshot;
         } catch (error) {

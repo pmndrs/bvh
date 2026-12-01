@@ -240,6 +240,21 @@ describe('merged static instances through an instance source', () => {
         scene.dispose();
     });
 
+    it('a snapshot whose static array has the wrong length: nothing merges (reported once), and the top level is built as usual', async () => {
+        const { host, source, scene, frame } = await sourcedScene({ warn: (message) => warnings.push(message) });
+        const warnings: string[] = [];
+        const instances = hostScene();
+        for (const [slot, instance] of instances) host.write(slot, instance, instance.static === true);
+        vi.spyOn(source, 'snapshot').mockImplementation(() => ({ ...host.snapshot(), static: Uint8Array.of(1) }));
+        frame({ instanceSetChanged: true });
+        await scene.whenBuilt();
+        frame();
+        expect(scene.counts.mergedGroups).toBe(0);
+        expect(scene.topLevelInstanceCount).toBe(instances.size);
+        expect(warnings.filter((warning) => /static/.test(warning))).toHaveLength(1);
+        scene.dispose();
+    });
+
     it("a mesh handle the host asks for that a group's mesh-table entry holds: the entry moves, and rays keep seeing the group", async () => {
         const { host, scene, frame } = await sourcedScene();
         const instances = hostScene();

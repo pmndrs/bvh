@@ -581,7 +581,8 @@ export function topLevelInputFromSnapshot(snapshot: GpuTopLevelInstanceSnapshot,
 /** Throws a RangeError for a snapshot whose arrays don't agree (or that names a slot twice); returns its instance count. */
 export function checkInstanceSnapshot(snapshot: GpuTopLevelInstanceSnapshot, where: string): number {
     const count = snapshot.slots.length;
-    const sizes = { meshSlots: snapshot.meshSlots.length, flags: snapshot.flags.length, instanceIndices: snapshot.instanceIndices.length, ...(snapshot.static ? { static: snapshot.static.length } : {}) };
+    // `static` is not checked here: the top level ignores it (SceneTrees checks it when it merges).
+    const sizes = { meshSlots: snapshot.meshSlots.length, flags: snapshot.flags.length, instanceIndices: snapshot.instanceIndices.length };
     for (const [name, length] of Object.entries(sizes)) {
         if (length !== count) throw new RangeError(`${where}: the instance snapshot has ${count} slots and ${length} ${name}`);
     }

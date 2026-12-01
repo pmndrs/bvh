@@ -450,6 +450,8 @@ describe('the GPU top level with an instance source', () => {
         expect(() => topLevelInputFromSnapshot({ ...good, flags: good.flags.subarray(1) }, () => {})).toThrow(/1 flags/);
         expect(() => topLevelInputFromSnapshot({ ...good, objectToWorld: good.objectToWorld.subarray(16) }, () => {})).toThrow(/objectToWorld/);
         expect(() => topLevelInputFromSnapshot({ ...good, slots: Uint32Array.of(3, 3) }, () => {})).toThrow(/more than once/);
+        // `static` is SceneTrees' business (merging): the top level ignores it, a wrong length included.
+        expect(() => topLevelInputFromSnapshot({ ...good, static: Uint8Array.of(1) }, () => {})).not.toThrow();
         // The input is a copy: its buffers move into the worker, the caller's arrays stay.
         const input = topLevelInputFromSnapshot(good, () => {});
         expect(input.slots.buffer).not.toBe(good.slots.buffer);
