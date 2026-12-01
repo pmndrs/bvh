@@ -15,7 +15,9 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
   O(T log T) for a stream of T triangles. An instance of a mesh that already has (or had) a tree never merges, so
   nothing traced on its own is ever hidden by a merge. With an instance source the merge reads the snapshot of each
   update that reports a set change (shared with the shape build). Movable scene files streamed in after the first
-  update merge their statics into new groups too. New: `counts.groupsCombined`, `SceneTrees.mergedGroups`. The CPU
+  update merge their statics into new groups too. New: `counts.groupsCombined`, `SceneTrees.mergedGroups`. **Group numbers now have
+  gaps** once groups are combined or go (they are never reused): walk `mergedGroups`, not `0` to
+  `counts.mergedGroups - 1`. The CPU
   top level now takes a source's reported changes when it rebuilds (they stayed set before; nothing read them).
 - **Merged static instances leave their groups instead of throwing.** **Behaviour change:** `setTransform`,
   `setInstance` (visibility, `contributesToGi`, mask or material), `removeInstance` and `replaceMesh` on a merged

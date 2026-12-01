@@ -26,6 +26,7 @@ import { createRandom, randomAffine, randomRays, tessellatedQuad } from '../trac
 import { assembleTraceScene, type TraceSceneData } from '../trace/scene-assembly.ts';
 import type { Mat4, TopLevelBvh } from '../trace/top-level.ts';
 import type { GpuTopLevel } from '../trace/top-level-gpu.ts';
+import { SceneTreesLog } from '../../examples/shared/stats.ts';
 import { MERGED_GROUP_FAN_IN, SceneTrees, type SceneBuildEvent, type SceneTreesOptions, type SceneTreesUpdateOptions } from './scene-trees.ts';
 
 afterEach(() => {
@@ -166,6 +167,11 @@ describe('merging after the first update', () => {
             expect(scene.counts.mergedGroups).toBe(2);
             // The first update's group was built once: no late static, no combination ever rebuilt it.
             expect(groupBuilds(builds).get(0)).toBe(1);
+            // Group numbers have gaps now (combined groups are gone): the examples' stats walk the live ones.
+            expect(scene.mergedGroups).toHaveLength(2);
+            expect(scene.mergedGroups.some((group, index) => group !== index)).toBe(true);
+            const tree = new SceneTreesLog().tree(scene, []);
+            expect(tree.triangles).toBe(scene.mergedGroups.reduce((total, group) => total + scene.groupStatus(group).placement!.triangleCount, 0));
             scene.dispose();
         });
     }
