@@ -56,6 +56,7 @@ ratios):
 | Sponza | MiB | Against theirs (SAH) |
 | --- | ---: | ---: |
 | **Ours**, `corners: 'positions'` (what `/three`'s `computeBoundsTree` builds) | 284.4 | 5.6x |
+| Ours, `corners: 'positions'` and `nodeFormat: 'quantized'` (an option) | 191.8 | 3.8x |
 | Ours, records (the core `CpuMeshBvh` default) | 459.7 | 9.1x |
 | three-mesh-bvh, CENTER / SAH | 51.5 / 50.6 | |
 
@@ -72,6 +73,14 @@ build read back) each triangle is 48 bytes instead of 16, a copy of its corners.
 (`corners: 'positions'` answers the same, bit for bit, at 0.91-1.06x the rate); it buys a tree that needs no geometry
 and is unaffected by edits until `refit()`. A static scene traced on the GPU keeps no CPU tree, so all of this is the
 cost of the CPU query API only.
+
+**`nodeFormat: 'quantized'`** (on `CpuMeshBvh` and `/three`'s trees; off by default) halves the nodes: 32 bytes each,
+the GPU's quantized node, 16.9 bytes per triangle of Sponza instead of 33.8, so the tree is 35.0 bytes per triangle
+against three-mesh-bvh's 9.2. Every query gives the same answer. Measured against the 64-byte tree in one process on
+an Apple M5 (knot, room and Sponza, 2026-12-01): raycasts 0.96-1.19x the rate, box queries 0.98-1.02x, closest point
+0.91-1.03x, sphere queries 0.87-0.93x, and a refit 1.4-1.6x the time (it finds the mesh's new grid, then rounds every
+box onto it). It is an option and not the default because of the refit, and because the boxes a `shapecast` callback
+sees are the rounded ones. Not measured on the i9 or in Chrome.
 
 ### Scene accounting
 

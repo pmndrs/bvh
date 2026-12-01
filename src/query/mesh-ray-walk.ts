@@ -6,8 +6,10 @@
  * in the same order on the same doubles, so the hits are its hits bit for bit
  * (`mesh-ray-walk.test.ts`), tie rules and signed zeros included. What it
  * leaves out is what a mesh tree's closest-hit query never reads: the second
- * level's bookkeeping (there is one instance), quantized, wide and merged
- * trees, masks, counters, and the hit's normal and material. The top level's
+ * level's bookkeeping (there is one instance), wide and merged trees, masks,
+ * counters, and the hit's normal and material. Quantized nodes are decoded as
+ * `decodeQuantizedNode` decodes them, plane by plane, so the reference's
+ * quantized walk is matched bit for bit too. The top level's
  * one box test and the ray's trip through the instance's rows are kept as
  * written there, since they decide the same misses and round the same way.
  *
@@ -31,6 +33,9 @@ import {
     TOP_HEADER_WORD,
     TOP_LEVEL_HEADER_WORDS,
     INSTANCE_RECORD_WORDS,
+    GPU_LAYOUT_NODE_FRAME_WORD as NODE_FRAME_WORD,
+    GPU_LAYOUT_QUANTIZED_NODE_WORD as QUANTIZED_NODE_WORD,
+    QUANTIZED_NODE_WORDS,
     TRACE_STACK_SIZE,
     TRIANGLE_FLAG_FLIP_FRONT_FACE,
     TRIANGLE_WORD,
@@ -76,8 +81,10 @@ export interface MeshRayWalkHit {
 }
 
 export interface MeshRayWalkSource {
-    /** `f32` nodes, 64 bytes each, the root at node 0. */
+    /** `f32` nodes, 64 bytes each, the root at node 0; or with `quantized` the frame slot and then 32-byte nodes. */
     readonly nodes: ArrayBuffer;
+    /** The nodes are quantized (quantized-nodes.ts): the root is the slot after the frame. */
+    readonly quantized?: boolean;
     /** 48-byte records, or with `indexed` 16-byte indexed triangles with no mesh header (vertex base 0). */
     readonly triangles: ArrayBuffer;
     readonly indexed: boolean;
@@ -110,6 +117,7 @@ export class MeshRayWalk {
     private readonly triangleWords: Uint32Array;
     private readonly cornerFloats: Float32Array;
     private readonly indexed: boolean;
+    private readonly quantized: boolean;
     private readonly topFloats: Float32Array;
     /** Word of the top level's one node, and of its one instance record. */
     private readonly topNode: number;
@@ -123,6 +131,7 @@ export class MeshRayWalk {
         this.triangleWords = new Uint32Array(source.triangles);
         this.cornerFloats = source.cornerFloats;
         this.indexed = source.indexed;
+        this.quantized = source.quantized === true;
         this.topFloats = new Float32Array(source.topLevel);
         this.record = TOP_LEVEL_HEADER_WORDS;
         this.topNode = TOP_LEVEL_HEADER_WORDS + INSTANCE_RECORD_WORDS;
@@ -154,6 +163,7 @@ export class MeshRayWalk {
         const triangleWords = this.triangleWords;
         const cornerFloats = this.cornerFloats;
         const indexed = this.indexed;
+        const quantized = this.quantized;
         const topFloats = this.topFloats;
         const stack = this.stack;
         const cull = side !== DOUBLE_SIDE;
@@ -223,6 +233,18 @@ export class MeshRayWalk {
         const originKy = ky === 0 ? ox : ky === 1 ? oy : oz;
         const originKz = kz === 0 ? ox : kz === 1 ? oy : oz;
 
+        // A quantized tree's grid (the frame slot before the root): a plane is `origin + q * step`, an exact `f32`,
+        // so decoding in doubles gives the reference's decoded node.
+        let gridX = 0, gridY = 0, gridZ = 0, stepX = 0, stepY = 0, stepZ = 0;
+        if (quantized) {
+            gridX = nodeFloats[NODE_FRAME_WORD.origin];
+            gridY = nodeFloats[NODE_FRAME_WORD.origin + 1];
+            gridZ = nodeFloats[NODE_FRAME_WORD.origin + 2];
+            stepX = nodeFloats[NODE_FRAME_WORD.step];
+            stepY = nodeFloats[NODE_FRAME_WORD.step + 1];
+            stepZ = nodeFloats[NODE_FRAME_WORD.step + 2];
+        }
+
         let found = false;
         let depth = 0;
         let index = 0;
@@ -230,67 +252,124 @@ export class MeshRayWalk {
 
         for (;;) {
             if (count === 0) {
-                const node = index * BVH_NODE_WORDS;
-
-                let enter = boxNear;
-                let exit = Infinity;
-                let toMin = (nodeFloats[node + LEFT_MIN] - ox) * inverseX;
-                let toMax = (nodeFloats[node + LEFT_MAX] - ox) * inverseX;
-                enter = Math.max(enter, Math.min(toMin, toMax));
-                exit = Math.min(exit, Math.max(toMin, toMax));
-                toMin = (nodeFloats[node + LEFT_MIN + 1] - oy) * inverseY;
-                toMax = (nodeFloats[node + LEFT_MAX + 1] - oy) * inverseY;
-                enter = Math.max(enter, Math.min(toMin, toMax));
-                exit = Math.min(exit, Math.max(toMin, toMax));
-                toMin = (nodeFloats[node + LEFT_MIN + 2] - oz) * inverseZ;
-                toMax = (nodeFloats[node + LEFT_MAX + 2] - oz) * inverseZ;
-                enter = Math.max(enter, Math.min(toMin, toMax));
-                exit = Math.min(exit, Math.max(toMin, toMax));
-                exit = Math.min(exit * BOX_EXIT_PADDING, boxFar);
-                const hitLeft = enter <= exit;
-                const leftEntry = enter;
-
-                const rightIndex = nodeWords[node + RIGHT_INDEX];
+                let hitLeft: boolean;
+                let leftEntry: number;
+                let leftReference: number;
                 let hitRight = false;
                 let rightEntry = Infinity;
-                if (rightIndex !== EMPTY_CHILD_INDEX) {
-                    enter = boxNear;
-                    exit = Infinity;
-                    toMin = (nodeFloats[node + RIGHT_MIN] - ox) * inverseX;
-                    toMax = (nodeFloats[node + RIGHT_MAX] - ox) * inverseX;
+                let rightReference = 0;
+                if (quantized) {
+                    // decodeQuantizedNode's planes, then the f32 node's test.
+                    const node = (index + 1) * QUANTIZED_NODE_WORDS;
+
+                    let enter = boxNear;
+                    let exit = Infinity;
+                    let planes = nodeWords[node + QUANTIZED_NODE_WORD.leftX];
+                    let toMin = (gridX + (planes & 0xffff) * stepX - ox) * inverseX;
+                    let toMax = (gridX + (planes >>> 16) * stepX - ox) * inverseX;
                     enter = Math.max(enter, Math.min(toMin, toMax));
                     exit = Math.min(exit, Math.max(toMin, toMax));
-                    toMin = (nodeFloats[node + RIGHT_MIN + 1] - oy) * inverseY;
-                    toMax = (nodeFloats[node + RIGHT_MAX + 1] - oy) * inverseY;
+                    planes = nodeWords[node + QUANTIZED_NODE_WORD.leftY];
+                    toMin = (gridY + (planes & 0xffff) * stepY - oy) * inverseY;
+                    toMax = (gridY + (planes >>> 16) * stepY - oy) * inverseY;
                     enter = Math.max(enter, Math.min(toMin, toMax));
                     exit = Math.min(exit, Math.max(toMin, toMax));
-                    toMin = (nodeFloats[node + RIGHT_MIN + 2] - oz) * inverseZ;
-                    toMax = (nodeFloats[node + RIGHT_MAX + 2] - oz) * inverseZ;
+                    planes = nodeWords[node + QUANTIZED_NODE_WORD.leftZ];
+                    toMin = (gridZ + (planes & 0xffff) * stepZ - oz) * inverseZ;
+                    toMax = (gridZ + (planes >>> 16) * stepZ - oz) * inverseZ;
                     enter = Math.max(enter, Math.min(toMin, toMax));
                     exit = Math.min(exit, Math.max(toMin, toMax));
                     exit = Math.min(exit * BOX_EXIT_PADDING, boxFar);
-                    hitRight = enter <= exit && enter < Infinity;
-                    rightEntry = enter;
+                    hitLeft = enter <= exit;
+                    leftEntry = enter;
+                    leftReference = nodeWords[node + QUANTIZED_NODE_WORD.leftReference];
+
+                    rightReference = nodeWords[node + QUANTIZED_NODE_WORD.rightReference];
+                    if (rightReference !== EMPTY_CHILD_INDEX) {
+                        enter = boxNear;
+                        exit = Infinity;
+                        planes = nodeWords[node + QUANTIZED_NODE_WORD.rightX];
+                        toMin = (gridX + (planes & 0xffff) * stepX - ox) * inverseX;
+                        toMax = (gridX + (planes >>> 16) * stepX - ox) * inverseX;
+                        enter = Math.max(enter, Math.min(toMin, toMax));
+                        exit = Math.min(exit, Math.max(toMin, toMax));
+                        planes = nodeWords[node + QUANTIZED_NODE_WORD.rightY];
+                        toMin = (gridY + (planes & 0xffff) * stepY - oy) * inverseY;
+                        toMax = (gridY + (planes >>> 16) * stepY - oy) * inverseY;
+                        enter = Math.max(enter, Math.min(toMin, toMax));
+                        exit = Math.min(exit, Math.max(toMin, toMax));
+                        planes = nodeWords[node + QUANTIZED_NODE_WORD.rightZ];
+                        toMin = (gridZ + (planes & 0xffff) * stepZ - oz) * inverseZ;
+                        toMax = (gridZ + (planes >>> 16) * stepZ - oz) * inverseZ;
+                        enter = Math.max(enter, Math.min(toMin, toMax));
+                        exit = Math.min(exit, Math.max(toMin, toMax));
+                        exit = Math.min(exit * BOX_EXIT_PADDING, boxFar);
+                        hitRight = enter <= exit && enter < Infinity;
+                        rightEntry = enter;
+                    }
+                } else {
+                    const node = index * BVH_NODE_WORDS;
+
+                    let enter = boxNear;
+                    let exit = Infinity;
+                    let toMin = (nodeFloats[node + LEFT_MIN] - ox) * inverseX;
+                    let toMax = (nodeFloats[node + LEFT_MAX] - ox) * inverseX;
+                    enter = Math.max(enter, Math.min(toMin, toMax));
+                    exit = Math.min(exit, Math.max(toMin, toMax));
+                    toMin = (nodeFloats[node + LEFT_MIN + 1] - oy) * inverseY;
+                    toMax = (nodeFloats[node + LEFT_MAX + 1] - oy) * inverseY;
+                    enter = Math.max(enter, Math.min(toMin, toMax));
+                    exit = Math.min(exit, Math.max(toMin, toMax));
+                    toMin = (nodeFloats[node + LEFT_MIN + 2] - oz) * inverseZ;
+                    toMax = (nodeFloats[node + LEFT_MAX + 2] - oz) * inverseZ;
+                    enter = Math.max(enter, Math.min(toMin, toMax));
+                    exit = Math.min(exit, Math.max(toMin, toMax));
+                    exit = Math.min(exit * BOX_EXIT_PADDING, boxFar);
+                    hitLeft = enter <= exit;
+                    leftEntry = enter;
+                    leftReference = ((nodeWords[node + LEFT_COUNT] << REF_COUNT_SHIFT) | nodeWords[node + LEFT_INDEX]) >>> 0;
+
+                    const rightIndex = nodeWords[node + RIGHT_INDEX];
+                    if (rightIndex !== EMPTY_CHILD_INDEX) {
+                        enter = boxNear;
+                        exit = Infinity;
+                        toMin = (nodeFloats[node + RIGHT_MIN] - ox) * inverseX;
+                        toMax = (nodeFloats[node + RIGHT_MAX] - ox) * inverseX;
+                        enter = Math.max(enter, Math.min(toMin, toMax));
+                        exit = Math.min(exit, Math.max(toMin, toMax));
+                        toMin = (nodeFloats[node + RIGHT_MIN + 1] - oy) * inverseY;
+                        toMax = (nodeFloats[node + RIGHT_MAX + 1] - oy) * inverseY;
+                        enter = Math.max(enter, Math.min(toMin, toMax));
+                        exit = Math.min(exit, Math.max(toMin, toMax));
+                        toMin = (nodeFloats[node + RIGHT_MIN + 2] - oz) * inverseZ;
+                        toMax = (nodeFloats[node + RIGHT_MAX + 2] - oz) * inverseZ;
+                        enter = Math.max(enter, Math.min(toMin, toMax));
+                        exit = Math.min(exit, Math.max(toMin, toMax));
+                        exit = Math.min(exit * BOX_EXIT_PADDING, boxFar);
+                        hitRight = enter <= exit && enter < Infinity;
+                        rightEntry = enter;
+                        rightReference = ((nodeWords[node + RIGHT_COUNT] << REF_COUNT_SHIFT) | rightIndex) >>> 0;
+                    }
                 }
 
                 if (hitLeft && leftEntry < Infinity) {
+                    let next = leftReference;
                     if (hitRight && !(leftEntry < rightEntry || leftEntry === boxNear)) {
                         // Right first; left waits.
-                        stack[depth++] = ((nodeWords[node + LEFT_COUNT] << REF_COUNT_SHIFT) | nodeWords[node + LEFT_INDEX]) >>> 0;
-                        index = rightIndex;
-                        count = nodeWords[node + RIGHT_COUNT];
-                    } else {
-                        if (hitRight) stack[depth++] = ((nodeWords[node + RIGHT_COUNT] << REF_COUNT_SHIFT) | rightIndex) >>> 0;
-                        index = nodeWords[node + LEFT_INDEX];
-                        count = nodeWords[node + LEFT_COUNT];
+                        stack[depth++] = leftReference;
+                        next = rightReference;
+                    } else if (hitRight) {
+                        stack[depth++] = rightReference;
                     }
+                    index = next & REF_INDEX_MASK;
+                    count = next >>> REF_COUNT_SHIFT;
                     // The reference walk's stack also holds the instance's marker.
                     if (depth + 1 > TRACE_STACK_SIZE) throw new RangeError(`the trace stack overflowed: ${depth + 1} entries, room for ${TRACE_STACK_SIZE}`);
                     continue;
                 }
                 if (hitRight) {
-                    index = rightIndex;
-                    count = nodeWords[node + RIGHT_COUNT];
+                    index = rightReference & REF_INDEX_MASK;
+                    count = rightReference >>> REF_COUNT_SHIFT;
                     continue;
                 }
             } else {
@@ -378,6 +457,6 @@ export function createMeshRayWalk(source: MeshRayWalkSource): MeshRayWalk | null
     if (topWords[node + LEFT_INDEX] !== 0 || topWords[node + LEFT_COUNT] !== 1 || topWords[node + RIGHT_INDEX] !== EMPTY_CHILD_INDEX) return null;
     const flags = topWords[record + INSTANCE_WORD.flags];
     if ((flags & INSTANCE_FLAG.merged) !== 0 || (instanceMaskFromFlags(flags) & RAY_MASK_ALL) === 0) return null;
-    if (topWords[record + INSTANCE_WORD.rootNodeOffset] !== 0 || topWords[record + INSTANCE_WORD.triangleOffset] !== 0) return null;
+    if (topWords[record + INSTANCE_WORD.rootNodeOffset] !== (source.quantized ? 1 : 0) || topWords[record + INSTANCE_WORD.triangleOffset] !== 0) return null;
     return new MeshRayWalk(source);
 }

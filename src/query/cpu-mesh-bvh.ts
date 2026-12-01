@@ -123,11 +123,19 @@
  *   {@link CpuMeshBvh.serialize} writes an indexed file (load it with the same
  *   geometry as `source`).
  *
- * **Quantized trees** (`nodeFormat: 'quantized'`, docs/internals/design/compressed-nodes.md)
- * are decoded to 64-byte nodes once, in the constructor (`dequantizeNodes`).
- * Each decoded plane is exact (the frame rule), so {@link CpuMeshBvh.traverse}
- * hands `intersectsBounds` plain `f32` boxes that are a little looser than the
- * exact ones and always contain their subtree: `BVH_CONTAINED` stays right.
+ * **Nodes** are 64 bytes by default. A quantized layout (`nodeFormat:
+ * 'quantized'`, docs/internals/design/compressed-nodes.md) given without the
+ * option is decoded to them once, in the constructor (`dequantizeNodes`).
+ * With the option `nodeFormat: 'quantized'` the tree keeps 32-byte nodes
+ * instead (an `f32` layout is packed, a quantized one kept as it is) and
+ * every walk decodes the boxes it visits: a plane is `origin + q * step`,
+ * exact by the frame rule. Either way {@link CpuMeshBvh.traverse} hands
+ * `intersectsBounds` plain `f32` boxes that are a little looser than the exact
+ * ones and always contain their subtree, so `BVH_CONTAINED` stays right and
+ * every query's answer is the 64-byte tree's. {@link CpuMeshBvh.refit} then
+ * finds the mesh's new grid first and packs each box as it is made
+ * (`refitQuantizedTree`): `quantizeNodes` of the `f32` refit bit for bit, at
+ * about 1.4 times its time.
  * `layout` is then `f32`, {@link CpuMeshBvh.refit} makes its boxes exact again,
  * and {@link CpuMeshBvh.serialize} writes `f32` nodes.
  */
@@ -141,14 +149,17 @@ import {
     GPU_LAYOUT_MAX_LEAF_PRIMITIVES,
     GPU_LAYOUT_NO_PARENT,
     GPU_LAYOUT_NODE_BYTES,
+    GPU_LAYOUT_NODE_FRAME_WORD,
     GPU_LAYOUT_NODE_WORD,
     GPU_LAYOUT_NODE_WORDS,
+    GPU_LAYOUT_QUANTIZED_NODE_WORDS,
     GPU_LAYOUT_TRIANGLE_BYTES,
     GPU_LAYOUT_TRIANGLE_WORD,
     type GpuLayoutMeshBvh,
+    type GpuLayoutNodeFormat,
 } from '../gpu-layout.ts';
 import type { MeshInput } from '../mesh-input.ts';
-import { dequantizeNodes } from '../quantized-nodes.ts';
+import { dequantizeNodes, nodeFrameOf, quantizeAxis, quantizeNodes, writeNodeFrame } from '../quantized-nodes.ts';
 import { BVH_FLOAT_MAX, refitOrderOf } from '../refit-cpu.ts';
 import { deserializeLayout, serializeLayout } from '../serialize.ts';
 import { indexedFromRecords, recordsFromIndexed } from '../indexed-leaves.ts';
@@ -187,6 +198,11 @@ import {
 } from './shapes.ts';
 
 const TRIANGLE_WORDS = GPU_LAYOUT_TRIANGLE_BYTES / 4;
+/** Words of a quantized node (and of the frame slot before the root); a child's reference is word 3 of its four. */
+const QUANTIZED_WORDS = GPU_LAYOUT_QUANTIZED_NODE_WORDS;
+/** A reference's leaf count is above this many index bits (`REF_COUNT_SHIFT`). */
+const REFERENCE_COUNT_SHIFT = 28;
+const REFERENCE_INDEX_MASK = 0x0fffffff;
 /** Words of an indexed triangle: vertex indices at 0-2, id and flags at 3. */
 const INDEXED_WORDS = GPU_LAYOUT_INDEXED_TRIANGLE_BYTES / 4;
 const INDEXED_ID_WORD = GPU_LAYOUT_INDEXED_TRIANGLE_WORD.idFlags;
@@ -439,6 +455,8 @@ export interface CpuMeshBvhBuildOptions {
     readonly onProgress?: (progress: number) => void;
     /** As {@link CpuMeshBvhOptions.corners}. `'positions'` builds indexed triangles directly (tinybvh writes them). Default `'records'`. */
     readonly corners?: CpuMeshBvhCorners;
+    /** As {@link CpuMeshBvhOptions.nodeFormat}. Default `'f32'`. */
+    readonly nodeFormat?: GpuLayoutNodeFormat;
 }
 
 export interface CpuMeshBvhOptions {
@@ -457,6 +475,14 @@ export interface CpuMeshBvhOptions {
      * edits, so refit after editing it.
      */
     readonly corners?: CpuMeshBvhCorners;
+    /**
+     * How the tree keeps its nodes (see the file comment): `'f32'` (the
+     * default: 64 bytes per node, exact boxes) or `'quantized'` (32 bytes per
+     * node: each box as 16-bit planes on the mesh's grid, a little looser,
+     * always around the exact one). Every query gives the same answer; the
+     * boxes {@link CpuMeshBvh.traverse} hands out are the looser ones.
+     */
+    readonly nodeFormat?: GpuLayoutNodeFormat;
 }
 
 /** Where a {@link CpuMeshBvh} reads its triangles' corners: a records copy, or the source's positions. */
@@ -529,8 +555,10 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
     readonly layout: GpuLayoutMeshBvh;
     /** The geometry the tree was built from, if known (kept by reference). */
     protected source: MeshInput | null;
-    private readonly nodeFloats: Float32Array;
-    private readonly nodeWords: Uint32Array;
+    /** The nodes as the walks read them: `f32`, or quantized with their grid. */
+    private readonly view: NodeView;
+    /** `nodeFormat: 'quantized'`: 32-byte nodes after a frame slot. */
+    private readonly quantized: boolean;
     private readonly triangleFloats: Float32Array;
     private readonly triangleWords: Uint32Array;
     /** `corners: 'positions'`: the triangles are indexed and {@link cornerFloats} is the source's positions. */
@@ -571,8 +599,11 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
         // positions (docs/internals/design/indexed-leaves.md, "CpuMeshBvh").
         if (input.triangleLeaves === 'indexed' && !options.source) throw new RangeError('CpuMeshBvh: an indexed tree needs its geometry (options.source) for its corners');
         if (positionCorners && !options.source) throw new RangeError("CpuMeshBvh: corners: 'positions' needs the geometry (options.source) to read corners from");
-        // Quantized nodes are decoded once (docs/internals/design/compressed-nodes.md, "CpuMeshBvh"): CPU trees
-        // stay 64 bytes per node, and every box the queries see contains the exact one.
+        // The tree is checked (and its leaves put in order) as 64-byte nodes. With nodeFormat 'f32' those are kept
+        // (a quantized input stays decoded: docs/internals/design/compressed-nodes.md, "CpuMeshBvh"); with
+        // 'quantized' they are packed below and dropped.
+        const nodeFormat = options.nodeFormat ?? 'f32';
+        if (nodeFormat !== 'f32' && nodeFormat !== 'quantized') throw new RangeError(`CpuMeshBvh: nodeFormat must be 'f32' or 'quantized', got ${String(nodeFormat)}`);
         const decoded = dequantizeNodes(input);
         const indexed = decoded.triangleLeaves === 'indexed';
         let layout: GpuLayoutMeshBvh;
@@ -586,16 +617,27 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
         if (layout.nodeCount < 1 || layout.triangleCount < 1) throw new RangeError('CpuMeshBvh: the tree is empty');
         if (layout.parents.length !== layout.nodeCount) throw new RangeError(`CpuMeshBvh: ${layout.nodeCount} nodes need ${layout.nodeCount} parents, got ${layout.parents.length}`);
         if (layout.bounds.length < 6) throw new RangeError('CpuMeshBvh: the layout has no bounds');
-        this.layout = layout;
         this.source = options.source ?? null;
-        this.nodeFloats = new Float32Array(layout.nodes);
-        this.nodeWords = new Uint32Array(layout.nodes);
         this.triangleFloats = new Float32Array(layout.triangles);
         this.triangleWords = new Uint32Array(layout.triangles);
         this.positionCorners = positionCorners;
         this.cornerFloats = positionCorners ? options.source!.positions : this.triangleFloats;
         if (positionCorners) checkVertexIndices(this.triangleWords, layout.triangleCount, Math.floor(options.source!.positions.length / 3));
-        this.treeDepth = checkTreeShape(this.nodeWords, this.triangleWords, layout.nodeCount, layout.triangleCount, layout.parents, positionCorners);
+        this.treeDepth = checkTreeShape(new Uint32Array(layout.nodes), this.triangleWords, layout.nodeCount, layout.triangleCount, layout.parents, positionCorners);
+        this.quantized = nodeFormat === 'quantized';
+        if (this.quantized) {
+            if (input.nodeFormat === 'quantized') {
+                // The input's own planes (packing the decoded boxes again would move each a step out), with the
+                // leaf positions the check may have rewritten.
+                copyReferencesToQuantized(new Uint32Array(layout.nodes), layout.nodeCount, new Uint32Array(input.nodes));
+                layout = { ...layout, nodes: input.nodes, nodeFormat: 'quantized' };
+            } else {
+                layout = quantizeNodes(layout);
+            }
+        }
+        this.layout = layout;
+        this.view = { words: new Uint32Array(layout.nodes), floats: new Float32Array(layout.nodes), quantized: this.quantized, grid: new Float64Array(6), bounds: layout.bounds };
+        loadGrid(this.view);
         this.topLevel = this.makeTopLevel();
         this.tracer = this.makeTracer(false);
         this.filterTracer = this.makeTracer(true);
@@ -604,7 +646,7 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
 
     /** Builds a tree with tinybvh (`createTinyBvhBuilder()`), on this thread. Keeps `input` as its source. */
     static build(input: MeshInput, builder: TinyBvhBuilder, options: CpuMeshBvhBuildOptions = {}): CpuMeshBvh {
-        return new CpuMeshBvh(CpuMeshBvh.buildLayout(input, builder, options), { source: input, corners: options.corners });
+        return new CpuMeshBvh(CpuMeshBvh.buildLayout(input, builder, options), { source: input, corners: options.corners, nodeFormat: options.nodeFormat });
     }
 
     /** As {@link build}, loading tinybvh first. For many builds, keep one builder and use {@link build}. */
@@ -879,19 +921,17 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
      */
     traverse(callbacks: BvhTraverseCallbacks): boolean {
         const { intersectsBounds, intersectsRange, boundsTraverseOrder: order } = callbacks;
-        const words = this.nodeWords;
-        const floats = this.nodeFloats;
+        const view = this.view;
         const box = new Float32Array(6);
         // A root with only a left child is that child (a one-leaf tree: three's root leaf, reported unasked).
         let root = 0;
-        while (words[root * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.rightIndex] === GPU_LAYOUT_EMPTY_CHILD) {
-            const base = root * GPU_LAYOUT_NODE_WORDS;
-            const count = words[base + GPU_LAYOUT_NODE_WORD.leftCount];
+        while (!hasRightChild(view, root)) {
+            const count = slotCount(view, root * 2);
             if (count > 0) {
-                readSlotBox(floats, root * 2, box);
-                return Boolean(intersectsRange.call(callbacks, words[base + GPU_LAYOUT_NODE_WORD.leftIndex], count, false, 0, root * 2, box));
+                readSlotBox(view, root * 2, box);
+                return Boolean(intersectsRange.call(callbacks, slotIndex(view, root * 2), count, false, 0, root * 2, box));
             }
-            root = words[base + GPU_LAYOUT_NODE_WORD.leftIndex];
+            root = slotIndex(view, root * 2);
         }
         // Stack entries: child slot, depth and score (three-mesh-bvh's recursion, unrolled).
         const slots: number[] = [];
@@ -899,16 +939,16 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
         const scores: (number | undefined)[] = [];
         const limit = 2 * (this.treeDepth + 2);
         const pushChildren = (node: number, depth: number): void => {
-            const hasRight = words[node * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.rightIndex] !== GPU_LAYOUT_EMPTY_CHILD;
+            const hasRight = hasRightChild(view, node);
             let first = node * 2;
             let second = node * 2 + 1;
             let firstScore: number | undefined;
             let secondScore: number | undefined;
             if (order) {
-                readSlotBox(floats, first, box);
+                readSlotBox(view, first, box);
                 firstScore = order.call(callbacks, box);
                 if (hasRight) {
-                    readSlotBox(floats, second, box);
+                    readSlotBox(view, second, box);
                     secondScore = order.call(callbacks, box);
                     if (secondScore < firstScore) {
                         [first, second] = [second, first];
@@ -931,18 +971,16 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
             const slot = slots.pop()!;
             const depth = depths.pop()!;
             const score = scores.pop();
-            const base = (slot >> 1) * GPU_LAYOUT_NODE_WORDS;
-            const left = (slot & 1) === 0;
-            const index = words[base + (left ? GPU_LAYOUT_NODE_WORD.leftIndex : GPU_LAYOUT_NODE_WORD.rightIndex)];
-            const count = words[base + (left ? GPU_LAYOUT_NODE_WORD.leftCount : GPU_LAYOUT_NODE_WORD.rightCount)];
+            const index = slotIndex(view, slot);
+            const count = slotCount(view, slot);
             const isLeaf = count > 0;
-            readSlotBox(floats, slot, box);
+            readSlotBox(view, slot, box);
             const answer = intersectsBounds.call(callbacks, box, isLeaf, score, depth, slot);
             if (answer === BVH_CONTAINED) {
                 if (this.reportContained(callbacks, slot, depth, box)) return true;
             } else if (answer) {
                 if (isLeaf) {
-                    readSlotBox(floats, slot, box);
+                    readSlotBox(view, slot, box);
                     if (intersectsRange.call(callbacks, index, count, false, depth, slot, box)) return true;
                 } else {
                     pushChildren(index, depth + 1);
@@ -964,13 +1002,12 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
      * apart. A truthy return skips the node's children.
      */
     traverseNodes(callback: (depth: number, isLeaf: boolean, box: Float32Array, offsetOrSplit: number, count: number) => unknown): void {
-        const words = this.nodeWords;
-        const floats = this.nodeFloats;
+        const view = this.view;
         const left = new Float32Array(6);
         const right = new Float32Array(6);
         const splitAxis = (node: number): number => {
-            readSlotBox(floats, node * 2, left);
-            readSlotBox(floats, node * 2 + 1, right);
+            readSlotBox(view, node * 2, left);
+            readSlotBox(view, node * 2 + 1, right);
             let axis = 0;
             let widest = -1;
             for (let i = 0; i < 3; i++) {
@@ -983,14 +1020,13 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
             return axis;
         };
         let root = 0;
-        while (words[root * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.rightIndex] === GPU_LAYOUT_EMPTY_CHILD) {
-            const base = root * GPU_LAYOUT_NODE_WORDS;
-            const count = words[base + GPU_LAYOUT_NODE_WORD.leftCount];
+        while (!hasRightChild(view, root)) {
+            const count = slotCount(view, root * 2);
             if (count > 0) {
-                callback(0, true, Float32Array.from(this.layout.bounds.subarray(0, 6)), words[base + GPU_LAYOUT_NODE_WORD.leftIndex], count);
+                callback(0, true, Float32Array.from(this.layout.bounds.subarray(0, 6)), slotIndex(view, root * 2), count);
                 return;
             }
-            root = words[base + GPU_LAYOUT_NODE_WORD.leftIndex];
+            root = slotIndex(view, root * 2);
         }
         if (callback(0, false, Float32Array.from(this.layout.bounds.subarray(0, 6)), splitAxis(root), 0)) return;
         // Child slots and their depths, right pushed first so left comes out first.
@@ -999,15 +1035,15 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
         while (slots.length > 0) {
             const slot = slots.pop()!;
             const depth = depths.pop()!;
-            const { index, count } = readSlot(words, slot);
+            const { index, count } = readSlot(view, slot);
             const box = new Float32Array(6);
-            readSlotBox(floats, slot, box);
+            readSlotBox(view, slot, box);
             if (count > 0) {
                 callback(depth, true, box, index, count);
                 continue;
             }
             if (callback(depth, false, box, splitAxis(index), 0)) continue;
-            if (words[index * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.rightIndex] !== GPU_LAYOUT_EMPTY_CHILD) {
+            if (hasRightChild(view, index)) {
                 slots.push(index * 2 + 1);
                 depths.push(depth + 1);
             }
@@ -1053,15 +1089,15 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
 
     /** A contained box: its subtree's range, one run of tree positions (the constructor sees to it), in one call. True when told to stop. */
     private reportContained(callbacks: BvhTraverseCallbacks, slot: number, depth: number, box: Float32Array): boolean {
-        const words = this.nodeWords;
+        const view = this.view;
         let first = slot;
-        for (let at = readSlot(words, first); at.count === 0; at = readSlot(words, first)) first = at.index * 2;
+        for (let at = readSlot(view, first); at.count === 0; at = readSlot(view, first)) first = at.index * 2;
         let last = slot;
-        for (let at = readSlot(words, last); at.count === 0; at = readSlot(words, last)) {
-            last = words[at.index * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.rightIndex] === GPU_LAYOUT_EMPTY_CHILD ? at.index * 2 : at.index * 2 + 1;
+        for (let at = readSlot(view, last); at.count === 0; at = readSlot(view, last)) {
+            last = hasRightChild(view, at.index) ? at.index * 2 + 1 : at.index * 2;
         }
-        const offset = readSlot(words, first).index;
-        const end = readSlot(words, last).index + readSlot(words, last).count;
+        const offset = readSlot(view, first).index;
+        const end = readSlot(view, last).index + readSlot(view, last).count;
         return Boolean(callbacks.intersectsRange(offset, end - offset, true, depth, slot, box));
     }
 
@@ -1150,15 +1186,14 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
         const packed = packOrientedBox(obb, BOX_QUERY_PACKED);
         const { min, max } = box;
         const aligned = isIdentityMatrix(boxToMesh) && min.x - min.x + (min.y - min.y) + (min.z - min.z) + (max.x - max.x) + (max.y - max.y) + (max.z - max.z) === 0;
-        const words = this.nodeWords;
-        const floats = this.nodeFloats;
+        const view = this.view;
+        const { words, floats, quantized, grid } = view;
         let root = 0;
-        while (words[root * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.rightIndex] === GPU_LAYOUT_EMPTY_CHILD) {
-            const base = root * GPU_LAYOUT_NODE_WORDS;
-            const count = words[base + GPU_LAYOUT_NODE_WORD.leftCount];
+        while (!hasRightChild(view, root)) {
+            const count = slotCount(view, root * 2);
             // A one-leaf tree: its triangles are tested without a box test, as traverse reports the root leaf.
-            if (count > 0) return this.packedBoxMeetsRange(packed, words[base + GPU_LAYOUT_NODE_WORD.leftIndex], count);
-            root = words[base + GPU_LAYOUT_NODE_WORD.leftIndex];
+            if (count > 0) return this.packedBoxMeetsRange(packed, slotIndex(view, root * 2), count);
+            root = slotIndex(view, root * 2);
         }
         const stack = this.walkSlots();
         let top = 0;
@@ -1169,9 +1204,33 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
             const slot = stack[--top];
             const node = slot >> 1;
             const side = slot & 1;
-            const boxWord = node * GPU_LAYOUT_NODE_WORDS + side * GPU_LAYOUT_CHILD_STRIDE_WORDS;
-            const minX = floats[boxWord], minY = floats[boxWord + 1], minZ = floats[boxWord + 2];
-            const maxX = floats[boxWord + 4], maxY = floats[boxWord + 5], maxZ = floats[boxWord + 6];
+            let minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number;
+            let index: number;
+            let count: number;
+            if (quantized) {
+                const word = (node + 1) * QUANTIZED_WORDS + side * 4;
+                const x = words[word], y = words[word + 1], z = words[word + 2];
+                minX = grid[0] + (x & 0xffff) * grid[3];
+                maxX = grid[0] + (x >>> 16) * grid[3];
+                minY = grid[1] + (y & 0xffff) * grid[4];
+                maxY = grid[1] + (y >>> 16) * grid[4];
+                minZ = grid[2] + (z & 0xffff) * grid[5];
+                maxZ = grid[2] + (z >>> 16) * grid[5];
+                const reference = words[word + 3];
+                index = reference & REFERENCE_INDEX_MASK;
+                count = reference >>> REFERENCE_COUNT_SHIFT;
+            } else {
+                const boxWord = node * GPU_LAYOUT_NODE_WORDS + side * GPU_LAYOUT_CHILD_STRIDE_WORDS;
+                minX = floats[boxWord];
+                minY = floats[boxWord + 1];
+                minZ = floats[boxWord + 2];
+                maxX = floats[boxWord + 4];
+                maxY = floats[boxWord + 5];
+                maxZ = floats[boxWord + 6];
+                const referenceWord = node * GPU_LAYOUT_NODE_WORDS + side * SIDE_REFERENCE_STRIDE;
+                index = words[referenceWord + GPU_LAYOUT_NODE_WORD.leftIndex];
+                count = words[referenceWord + GPU_LAYOUT_NODE_WORD.leftCount];
+            }
             if (nodeBox) {
                 nodeBox.min.x = minX;
                 nodeBox.min.y = minY;
@@ -1183,16 +1242,13 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
             } else if (!alignedPackedBoxIntersectsBox(packed, minX, minY, minZ, maxX, maxY, maxZ)) {
                 continue;
             }
-            const referenceWord = node * GPU_LAYOUT_NODE_WORDS + side * SIDE_REFERENCE_STRIDE;
-            const index = words[referenceWord + GPU_LAYOUT_NODE_WORD.leftIndex];
-            const count = words[referenceWord + GPU_LAYOUT_NODE_WORD.leftCount];
             if (count > 0) {
                 if (this.packedBoxMeetsRange(packed, index, count)) return true;
                 continue;
             }
             // A typed array drops a write past its end without a word: never on a checked tree, but say so if it happens.
             if (top + 2 > stack.length) throw walkStackError(stack.length);
-            if (words[index * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.rightIndex] !== GPU_LAYOUT_EMPTY_CHILD) stack[top++] = index * 2 + 1;
+            if (hasRightChild(view, index)) stack[top++] = index * 2 + 1;
             stack[top++] = index * 2;
         }
         return false;
@@ -1330,8 +1386,8 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
     }
 
     /** This tree as {@link dualTraverse} reads it. */
-    private walkView(): TreeView {
-        return { words: this.nodeWords, floats: this.nodeFloats, bounds: this.layout.bounds };
+    private walkView(): NodeView {
+        return this.view;
     }
 
     /** {@link shapecast} with the core's types, whatever an adapter made of `shapecast`: the derived queries use it. */
@@ -1376,8 +1432,8 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
         // distance only shrinks, so a box that fails now fails then.
         const minThresholdSq = minThreshold * minThreshold;
         const maxThresholdSq = maxThreshold * maxThreshold;
-        const words = this.nodeWords;
-        const floats = this.nodeFloats;
+        const view = this.view;
+        const { words, floats, quantized } = view;
         const t = this.cornerFloats;
         const triangleWords = this.triangleWords;
         const indexed = this.positionCorners;
@@ -1391,16 +1447,15 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
         let root = 0;
         let rootLeaf = -1;
         let rootCount = 0;
-        while (words[root * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.rightIndex] === GPU_LAYOUT_EMPTY_CHILD) {
-            const base = root * GPU_LAYOUT_NODE_WORDS;
-            const count = words[base + GPU_LAYOUT_NODE_WORD.leftCount];
+        while (!hasRightChild(view, root)) {
+            const count = slotCount(view, root * 2);
             if (count > 0) {
                 // A one-leaf tree: its triangles are tested without a box test, as traverse reports the root leaf.
-                rootLeaf = words[base + GPU_LAYOUT_NODE_WORD.leftIndex];
+                rootLeaf = slotIndex(view, root * 2);
                 rootCount = count;
                 break;
             }
-            root = words[base + GPU_LAYOUT_NODE_WORD.leftIndex];
+            root = slotIndex(view, root * 2);
         }
         const slots = this.walkSlots();
         const scores = this.walkScores();
@@ -1448,13 +1503,14 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
                 leaf = -1;
             } else if (next >= 0) {
                 // traverse's pushChildren with boundsTraverseOrder: both scored, the lower visited first (ties: left).
-                const nodeWord = next * GPU_LAYOUT_NODE_WORDS;
                 if (top + 2 > slots.length) throw walkStackError(slots.length);
+                // The f32 nodes are read in place (a call per box here cost a quarter of the query's rate).
+                const nodeWord = next * GPU_LAYOUT_NODE_WORDS;
                 let first = next * 2;
-                let firstScore = boxDistanceSq(floats, nodeWord, px, py, pz);
-                if (words[nodeWord + GPU_LAYOUT_NODE_WORD.rightIndex] !== GPU_LAYOUT_EMPTY_CHILD) {
+                let firstScore = quantized ? quantizedSlotDistanceSq(view, first, px, py, pz) : boxDistanceSq(floats, nodeWord, px, py, pz);
+                if (quantized ? words[(next + 1) * QUANTIZED_WORDS + 7] !== GPU_LAYOUT_EMPTY_CHILD : words[nodeWord + GPU_LAYOUT_NODE_WORD.rightIndex] !== GPU_LAYOUT_EMPTY_CHILD) {
                     let second = first + 1;
-                    let secondScore = boxDistanceSq(floats, nodeWord + GPU_LAYOUT_CHILD_STRIDE_WORDS, px, py, pz);
+                    let secondScore = quantized ? quantizedSlotDistanceSq(view, second, px, py, pz) : boxDistanceSq(floats, nodeWord + GPU_LAYOUT_CHILD_STRIDE_WORDS, px, py, pz);
                     if (secondScore < firstScore) {
                         const slot = first;
                         first = second;
@@ -1478,9 +1534,17 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
                 const score = scores[--top];
                 if (!(score < best && score < maxThresholdSq)) continue;
                 const slot = slots[top];
-                const referenceWord = (slot >> 1) * GPU_LAYOUT_NODE_WORDS + (slot & 1) * SIDE_REFERENCE_STRIDE;
-                const index = words[referenceWord + GPU_LAYOUT_NODE_WORD.leftIndex];
-                const count = words[referenceWord + GPU_LAYOUT_NODE_WORD.leftCount];
+                let index: number;
+                let count: number;
+                if (quantized) {
+                    const reference = words[((slot >> 1) + 1) * QUANTIZED_WORDS + (slot & 1) * 4 + 3];
+                    index = reference & REFERENCE_INDEX_MASK;
+                    count = reference >>> REFERENCE_COUNT_SHIFT;
+                } else {
+                    const referenceWord = (slot >> 1) * GPU_LAYOUT_NODE_WORDS + (slot & 1) * SIDE_REFERENCE_STRIDE;
+                    index = words[referenceWord + GPU_LAYOUT_NODE_WORD.leftIndex];
+                    count = words[referenceWord + GPU_LAYOUT_NODE_WORD.leftCount];
+                }
                 if (count > 0) {
                     leaf = index;
                     leafCount = count;
@@ -1668,8 +1732,10 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
             if (!refitSourceLooksValid(positions, null, triangleCount, vertexCount)) this.checkRefitSource(positions, null, vertexCount);
             this.source = source;
             this.cornerFloats = positions;
-            this.refitOrder ??= childrenFollowParents(this.nodeWords, this.nodeCount) ? REVERSE_NODE_ORDER : refitOrderOf(this.layout.parents, this.nodeCount);
-            refitIndexedTreeFromSource(this.nodeFloats, this.nodeWords, this.nodeCount, this.refitOrder === REVERSE_NODE_ORDER ? null : this.refitOrder, this.triangleWords, positions, this.layout.bounds);
+            this.refitOrder ??= childrenFollowParents(this.view, this.nodeCount) ? REVERSE_NODE_ORDER : refitOrderOf(this.layout.parents, this.nodeCount);
+            const order = this.refitOrder === REVERSE_NODE_ORDER ? null : this.refitOrder;
+            if (this.quantized) refitQuantizedTree(this.view, this.nodeCount, order, null, this.triangleWords, triangleCount, positions, null, this.layout.bounds);
+            else refitIndexedTreeFromSource(this.view.floats, this.view.words, this.nodeCount, order, this.triangleWords, positions, this.layout.bounds);
             this.topLevel = this.makeTopLevel();
             this.tracer = this.makeTracer(false);
             this.filterTracer = this.makeTracer(true);
@@ -1683,8 +1749,10 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
         // the records and refits the boxes (refitTreeFromSource).
         if (!refitSourceLooksValid(positions, indices, triangleCount, vertexCount)) this.checkRefitSource(positions, indices, vertexCount);
         this.source = source;
-        this.refitOrder ??= childrenFollowParents(this.nodeWords, this.nodeCount) ? REVERSE_NODE_ORDER : refitOrderOf(this.layout.parents, this.nodeCount);
-        refitTreeFromSource(this.nodeFloats, this.nodeWords, this.nodeCount, this.refitOrder === REVERSE_NODE_ORDER ? null : this.refitOrder, this.triangleFloats, this.triangleWords, positions, indices ?? null, this.layout.bounds);
+        this.refitOrder ??= childrenFollowParents(this.view, this.nodeCount) ? REVERSE_NODE_ORDER : refitOrderOf(this.layout.parents, this.nodeCount);
+        const order = this.refitOrder === REVERSE_NODE_ORDER ? null : this.refitOrder;
+        if (this.quantized) refitQuantizedTree(this.view, this.nodeCount, order, this.triangleFloats, this.triangleWords, triangleCount, positions, indices ?? null, this.layout.bounds);
+        else refitTreeFromSource(this.view.floats, this.view.words, this.nodeCount, order, this.triangleFloats, this.triangleWords, positions, indices ?? null, this.layout.bounds);
         this.topLevel = this.makeTopLevel();
         this.tracer = this.makeTracer(false);
         this.filterTracer = this.makeTracer(true);
@@ -1753,19 +1821,21 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
     }
 
     private makeTopLevel(): TopLevelBvh {
-        return buildTopLevel([{ instanceIndex: 0, nodeOffset: 0, triangleOffset: 0, meshBounds: this.layout.bounds, objectToWorld: IDENTITY_TRANSFORM }]);
+        // A quantized tree's root is the slot after its frame.
+        return buildTopLevel([{ instanceIndex: 0, nodeOffset: this.quantized ? 1 : 0, triangleOffset: 0, meshBounds: this.layout.bounds, objectToWorld: IDENTITY_TRANSFORM }]);
     }
 
     private makeWalk(): MeshRayWalk | null {
-        return createMeshRayWalk({ nodes: this.layout.nodes, triangles: this.layout.triangles, indexed: this.positionCorners, cornerFloats: this.cornerFloats, topLevel: this.topLevel.buffer });
+        return createMeshRayWalk({ nodes: this.layout.nodes, quantized: this.quantized, triangles: this.layout.triangles, indexed: this.positionCorners, cornerFloats: this.cornerFloats, topLevel: this.topLevel.buffer });
     }
 
     private makeTracer(filtered: boolean): CpuTracer {
         // corners: 'positions': the walk's indexed loader over the tree's own triangles (no mesh header: vertex base 0)
         // and the source's positions, packed: the same f32 corners as the records, so the same hits bit for bit.
+        const nodes = { nodes: this.layout.nodes, nodeFormat: this.quantized ? ('quantized' as const) : ('f32' as const) };
         const scene = this.positionCorners
-            ? { nodes: this.layout.nodes, triangles: this.layout.triangles, topLevel: this.topLevel, triangleLeaves: 'indexed' as const, positions: this.cornerFloats, positionLayout: 'packed' as const }
-            : { nodes: this.layout.nodes, triangles: this.layout.triangles, topLevel: this.topLevel };
+            ? { ...nodes, triangles: this.layout.triangles, topLevel: this.topLevel, triangleLeaves: 'indexed' as const, positions: this.cornerFloats, positionLayout: 'packed' as const }
+            : { ...nodes, triangles: this.layout.triangles, topLevel: this.topLevel };
         const indexed = { indexedWithoutHeaders: this.positionCorners };
         return filtered ? createCpuTracer(scene, { ...indexed, triangleFilter: (candidate) => this.passes(candidate), filterEveryTriangle: true }) : createCpuTracer(scene, indexed);
     }
@@ -1775,13 +1845,76 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
 const SIDE_TRACE_OPTIONS: readonly CpuTraceOptions[] = [{ side: CPU_TRACE_FRONT_SIDE }, { side: CPU_TRACE_BACK_SIDE }, { side: CPU_TRACE_DOUBLE_SIDE }];
 
 /** Child slot `slot`'s reference: node or first tree position, and triangle count (0 for a node). */
-function readSlot(words: Uint32Array, slot: number): { index: number; count: number } {
+function readSlot(view: NodeView, slot: number): { index: number; count: number } {
+    return { index: slotIndex(view, slot), count: slotCount(view, slot) };
+}
+
+/** As {@link readSlot} on 64-byte nodes, for the constructor's check (it runs before the nodes are packed). */
+function readF32Slot(words: Uint32Array, slot: number): { index: number; count: number } {
     const base = (slot >> 1) * GPU_LAYOUT_NODE_WORDS;
     const left = (slot & 1) === 0;
     return {
         index: words[base + (left ? GPU_LAYOUT_NODE_WORD.leftIndex : GPU_LAYOUT_NODE_WORD.rightIndex)],
         count: words[base + (left ? GPU_LAYOUT_NODE_WORD.leftCount : GPU_LAYOUT_NODE_WORD.rightCount)],
     };
+}
+
+/**
+ * A tree's nodes as the walks read them. A child slot is `node * 2 + side`.
+ * `f32`: 64-byte nodes from node 0. Quantized: the frame slot, then 32-byte
+ * nodes, each child four words (three axis words, min plane in the low half,
+ * and the reference); `grid` is the frame, origin at 0-2 and step at 3-5, and
+ * a plane is `origin + q * step`, an exact `f32`.
+ */
+interface NodeView {
+    readonly words: Uint32Array;
+    readonly floats: Float32Array;
+    readonly quantized: boolean;
+    readonly grid: Float64Array;
+    /** The tree's bounds (the root's box). */
+    readonly bounds: ArrayLike<number>;
+}
+
+/** Reads a quantized view's frame slot into its `grid` (after construction and each refit). */
+function loadGrid(view: NodeView): void {
+    if (!view.quantized) return;
+    for (let axis = 0; axis < 3; axis++) {
+        view.grid[axis] = view.floats[GPU_LAYOUT_NODE_FRAME_WORD.origin + axis];
+        view.grid[3 + axis] = view.floats[GPU_LAYOUT_NODE_FRAME_WORD.step + axis];
+    }
+}
+
+/** A child slot's node or first tree position; {@link GPU_LAYOUT_EMPTY_CHILD} for a missing right child. */
+function slotIndex(view: NodeView, slot: number): number {
+    if (view.quantized) {
+        const reference = view.words[((slot >> 1) + 1) * QUANTIZED_WORDS + (slot & 1) * 4 + 3];
+        return reference === GPU_LAYOUT_EMPTY_CHILD ? GPU_LAYOUT_EMPTY_CHILD : reference & REFERENCE_INDEX_MASK;
+    }
+    return view.words[(slot >> 1) * GPU_LAYOUT_NODE_WORDS + (slot & 1) * SIDE_REFERENCE_STRIDE + GPU_LAYOUT_NODE_WORD.leftIndex];
+}
+
+/** A child slot's triangle count; 0 for a node (and for a missing right child). */
+function slotCount(view: NodeView, slot: number): number {
+    if (view.quantized) {
+        const reference = view.words[((slot >> 1) + 1) * QUANTIZED_WORDS + (slot & 1) * 4 + 3];
+        return reference === GPU_LAYOUT_EMPTY_CHILD ? 0 : reference >>> REFERENCE_COUNT_SHIFT;
+    }
+    return view.words[(slot >> 1) * GPU_LAYOUT_NODE_WORDS + (slot & 1) * SIDE_REFERENCE_STRIDE + GPU_LAYOUT_NODE_WORD.leftCount];
+}
+
+function hasRightChild(view: NodeView, node: number): boolean {
+    if (view.quantized) return view.words[(node + 1) * QUANTIZED_WORDS + 7] !== GPU_LAYOUT_EMPTY_CHILD;
+    return view.words[node * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.rightIndex] !== GPU_LAYOUT_EMPTY_CHILD;
+}
+
+/** Writes the references of `nodeCount` 64-byte nodes into quantized nodes (after their frame slot), leaving the planes. */
+function copyReferencesToQuantized(words: Uint32Array, nodeCount: number, quantized: Uint32Array): void {
+    for (let node = 0; node < nodeCount; node++) {
+        for (let side = 0; side < 2; side++) {
+            const { index, count } = readF32Slot(words, node * 2 + side);
+            quantized[(node + 1) * QUANTIZED_WORDS + side * 4 + 3] = index === GPU_LAYOUT_EMPTY_CHILD ? GPU_LAYOUT_EMPTY_CHILD : ((count << REFERENCE_COUNT_SHIFT) | index) >>> 0;
+        }
+    }
 }
 
 /**
@@ -1821,7 +1954,7 @@ function checkTreeShape(words: Uint32Array, triangleWords: Uint32Array, nodeCoun
         const slot = slots.pop()!;
         const slotDepth = depths.pop()!;
         const node = slot >> 1;
-        const { index, count } = readSlot(words, slot);
+        const { index, count } = readF32Slot(words, slot);
         if (index === GPU_LAYOUT_EMPTY_CHILD) {
             if ((slot & 1) === 0) fail(`node ${node} has no left child`);
             continue;
@@ -1854,7 +1987,7 @@ function checkTreeShape(words: Uint32Array, triangleWords: Uint32Array, nodeCoun
         let at = 0;
         for (const slot of leaves) {
             const indexWord = (slot >> 1) * GPU_LAYOUT_NODE_WORDS + ((slot & 1) === 0 ? GPU_LAYOUT_NODE_WORD.leftIndex : GPU_LAYOUT_NODE_WORD.rightIndex);
-            const { index, count } = readSlot(words, slot);
+            const { index, count } = readF32Slot(words, slot);
             triangleWords.set(copy.subarray(index * stride, (index + count) * stride), at * stride);
             words[indexWord] = at;
             at += count;
@@ -1866,7 +1999,18 @@ function checkTreeShape(words: Uint32Array, triangleWords: Uint32Array, nodeCoun
 }
 
 /** Copies child slot `slot`'s box (node `slot >> 1`, side `slot & 1`) into `box`. */
-function readSlotBox(floats: Float32Array, slot: number, box: Float32Array): void {
+function readSlotBox(view: NodeView, slot: number, box: Float32Array | Float64Array): void {
+    if (view.quantized) {
+        const { words, grid } = view;
+        const word = ((slot >> 1) + 1) * QUANTIZED_WORDS + (slot & 1) * 4;
+        for (let axis = 0; axis < 3; axis++) {
+            const planes = words[word + axis];
+            box[axis] = grid[axis] + (planes & 0xffff) * grid[3 + axis];
+            box[3 + axis] = grid[axis] + (planes >>> 16) * grid[3 + axis];
+        }
+        return;
+    }
+    const floats = view.floats;
     const base = (slot >> 1) * GPU_LAYOUT_NODE_WORDS + ((slot & 1) === 0 ? GPU_LAYOUT_NODE_WORD.leftMin : GPU_LAYOUT_NODE_WORD.rightMin);
     box[0] = floats[base];
     box[1] = floats[base + 1];
@@ -1885,13 +2029,10 @@ const IDENTITY_MATRIX: readonly number[] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 
 const REVERSE_NODE_ORDER = new Uint32Array(0);
 
 /** Whether every inner child's node index is above its parent's (tinybvh's and the depth-first layouts), so last-to-first visits children first. */
-function childrenFollowParents(words: Uint32Array, nodeCount: number): boolean {
-    for (let node = 0; node < nodeCount; node++) {
-        const base = node * GPU_LAYOUT_NODE_WORDS;
-        const left = words[base + GPU_LAYOUT_NODE_WORD.leftIndex];
-        if (words[base + GPU_LAYOUT_NODE_WORD.leftCount] === 0 && left !== GPU_LAYOUT_EMPTY_CHILD && left <= node) return false;
-        const right = words[base + GPU_LAYOUT_NODE_WORD.rightIndex];
-        if (words[base + GPU_LAYOUT_NODE_WORD.rightCount] === 0 && right !== GPU_LAYOUT_EMPTY_CHILD && right <= node) return false;
+function childrenFollowParents(view: NodeView, nodeCount: number): boolean {
+    for (let slot = 0; slot < nodeCount * 2; slot++) {
+        const index = slotIndex(view, slot);
+        if (slotCount(view, slot) === 0 && index !== GPU_LAYOUT_EMPTY_CHILD && index <= slot >> 1) return false;
     }
     return true;
 }
@@ -2095,6 +2236,117 @@ function unionOfChild(floats: Float32Array, words: Uint32Array, child: number, t
     target[slot + 6] = d2;
 }
 
+/**
+ * {@link CpuMeshBvh.refit} on quantized nodes, after validation. First the
+ * box around every triangle (with `records`, their corners are written from
+ * `positions` on the way; null reads the indexed triangles' own vertices), and
+ * from it the grid (`nodeFrameOf`). Then, in `order` (null: last to first),
+ * each leaf slot gets its box rounded outward onto the grid (`quantizeAxis`)
+ * and each inner slot the union of its child's two slots, which on one grid is
+ * the min and max of their plane numbers. The result is `quantizeNodes` of
+ * the `f32` refit, bit for bit: rounding outward keeps order, so the rounded
+ * union is the union of the rounded boxes.
+ */
+function refitQuantizedTree(
+    view: NodeView,
+    nodeCount: number,
+    order: Uint32Array | null,
+    records: Float32Array | null,
+    triangleWords: Uint32Array,
+    triangleCount: number,
+    positions: Float32Array,
+    indices: Uint16Array | Uint32Array | null,
+    bounds: Float32Array,
+): void {
+    const words = view.words;
+    const box = LEAF_BOX;
+    if (records) {
+        // The records' corners, as refitLeafSlot writes them.
+        for (let r = 0, end = triangleCount * TRIANGLE_WORDS; r < end; r += TRIANGLE_WORDS) {
+            const t3 = triangleWords[r + GPU_LAYOUT_TRIANGLE_WORD.originalIndex] * 3;
+            for (let corner = 0; corner < 3; corner++) {
+                const vertex = (indices ? indices[t3 + corner] : t3 + corner) * 3;
+                const to = r + (corner === 0 ? VERTEX0 : corner === 1 ? VERTEX1 : VERTEX2);
+                records[to] = positions[vertex];
+                records[to + 1] = positions[vertex + 1];
+                records[to + 2] = positions[vertex + 2];
+            }
+        }
+    }
+    leafBox(records, triangleWords, positions, 0, triangleCount, box);
+    for (let i = 0; i < 6; i++) bounds[i] = box[i];
+    const frame = nodeFrameOf(bounds);
+    writeNodeFrame(words, 0, frame);
+    loadGrid(view);
+    const { origin, step } = frame;
+    for (let k = 0; k < nodeCount; k++) {
+        const node = ((order ? order[k] : nodeCount - 1 - k) + 1) * QUANTIZED_WORDS;
+        for (let side = 0; side < 2; side++) {
+            const slot = node + side * 4;
+            const reference = words[slot + 3];
+            if (reference === GPU_LAYOUT_EMPTY_CHILD) continue;
+            const index = reference & REFERENCE_INDEX_MASK;
+            const count = reference >>> REFERENCE_COUNT_SHIFT;
+            if (count > 0) {
+                leafBox(records, triangleWords, positions, index, count, box);
+                words[slot] = quantizeAxis(box[0], box[3], origin[0], step[0]);
+                words[slot + 1] = quantizeAxis(box[1], box[4], origin[1], step[1]);
+                words[slot + 2] = quantizeAxis(box[2], box[5], origin[2], step[2]);
+                continue;
+            }
+            const child = (index + 1) * QUANTIZED_WORDS;
+            const single = words[child + 7] === GPU_LAYOUT_EMPTY_CHILD;
+            for (let axis = 0; axis < 3; axis++) {
+                const left = words[child + axis];
+                const right = single ? left : words[child + 4 + axis];
+                words[slot + axis] = (Math.min(left & 0xffff, right & 0xffff) | (Math.max(left >>> 16, right >>> 16) << 16)) >>> 0;
+            }
+        }
+    }
+}
+
+/** {@link refitQuantizedTree}'s scratch box, `[min x3, max x3]`. */
+const LEAF_BOX = new Float32Array(6);
+
+/** The box around `count` triangles from tree position `first`: their records' corners, or (`records` null) the indexed triangles' vertices in `positions`. */
+function leafBox(records: Float32Array | null, triangleWords: Uint32Array, positions: Float32Array, first: number, count: number, box: Float32Array): void {
+    let c0 = Infinity, c1 = Infinity, c2 = Infinity, d0 = -Infinity, d1 = -Infinity, d2 = -Infinity;
+    if (records) {
+        for (let r = first * TRIANGLE_WORDS, end = (first + count) * TRIANGLE_WORDS; r < end; r += TRIANGLE_WORDS) {
+            const ax = records[r + VERTEX0], ay = records[r + VERTEX0 + 1], az = records[r + VERTEX0 + 2];
+            const bx = records[r + VERTEX1], by = records[r + VERTEX1 + 1], bz = records[r + VERTEX1 + 2];
+            const cx = records[r + VERTEX2], cy = records[r + VERTEX2 + 1], cz = records[r + VERTEX2 + 2];
+            c0 = Math.min(c0, ax, bx, cx);
+            d0 = Math.max(d0, ax, bx, cx);
+            c1 = Math.min(c1, ay, by, cy);
+            d1 = Math.max(d1, ay, by, cy);
+            c2 = Math.min(c2, az, bz, cz);
+            d2 = Math.max(d2, az, bz, cz);
+        }
+    } else {
+        for (let r = first * INDEXED_WORDS, end = (first + count) * INDEXED_WORDS; r < end; r += INDEXED_WORDS) {
+            const a3 = triangleWords[r] * 3;
+            const b3 = triangleWords[r + 1] * 3;
+            const c3 = triangleWords[r + 2] * 3;
+            const ax = positions[a3], ay = positions[a3 + 1], az = positions[a3 + 2];
+            const bx = positions[b3], by = positions[b3 + 1], bz = positions[b3 + 2];
+            const cx = positions[c3], cy = positions[c3 + 1], cz = positions[c3 + 2];
+            c0 = Math.min(c0, ax, bx, cx);
+            d0 = Math.max(d0, ax, bx, cx);
+            c1 = Math.min(c1, ay, by, cy);
+            d1 = Math.max(d1, ay, by, cy);
+            c2 = Math.min(c2, az, bz, cz);
+            d2 = Math.max(d2, az, bz, cz);
+        }
+    }
+    box[0] = c0;
+    box[1] = c1;
+    box[2] = c2;
+    box[3] = d0;
+    box[4] = d1;
+    box[5] = d2;
+}
+
 /** The flat walks' guard: a stack (sized from the checked tree's depth) about to overflow means the layout isn't the tree it was. */
 function walkStackError(length: number): RangeError {
     return new RangeError(`CpuMeshBvh: the walk stack passed ${length} entries; the layout is not a tree (was it changed after the check?)`);
@@ -2113,6 +2365,17 @@ function boxDistanceSq(floats: Float32Array, minWord: number, px: number, py: nu
     const dx = Math.max(floats[minWord], Math.min(floats[minWord + 4], px)) - px;
     const dy = Math.max(floats[minWord + 1], Math.min(floats[minWord + 5], py)) - py;
     const dz = Math.max(floats[minWord + 2], Math.min(floats[minWord + 6], pz)) - pz;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+/** {@link boxDistanceSq} for child slot `slot` of a quantized tree. */
+function quantizedSlotDistanceSq(view: NodeView, slot: number, px: number, py: number, pz: number): number {
+    const { words, grid } = view;
+    const word = ((slot >> 1) + 1) * QUANTIZED_WORDS + (slot & 1) * 4;
+    const x = words[word], y = words[word + 1], z = words[word + 2];
+    const dx = Math.max(grid[0] + (x & 0xffff) * grid[3], Math.min(grid[0] + (x >>> 16) * grid[3], px)) - px;
+    const dy = Math.max(grid[1] + (y & 0xffff) * grid[4], Math.min(grid[1] + (y >>> 16) * grid[4], py)) - py;
+    const dz = Math.max(grid[2] + (z & 0xffff) * grid[5], Math.min(grid[2] + (z >>> 16) * grid[5], pz)) - pz;
     return dx * dx + dy * dy + dz * dz;
 }
 
@@ -2275,15 +2538,8 @@ function meshBounds(input: MeshInput): Float64Array {
     return out;
 }
 
-/** A tree's arrays, for {@link dualTraverse}. */
-interface TreeView {
-    readonly words: Uint32Array;
-    readonly floats: Float32Array;
-    readonly bounds: ArrayLike<number>;
-}
-
 /**
- * A node of a {@link TreeView}: a child slot (`>= 0`: its box and reference
+ * A node of a {@link NodeView}: a child slot (`>= 0`: its box and reference
  * are in the parent), or `-(node + 1)` for the root node (its box the tree's
  * bounds).
  */
@@ -2292,47 +2548,38 @@ type NodeHandle = number;
 type RangesReport = (offset1: number, count1: number, offset2: number, count2: number, depth1: number, nodeIndex1: number, depth2: number, nodeIndex2: number) => boolean;
 
 /** The root's handle: the first node with two children, or the one leaf of a one-leaf tree (as `traverse` finds it). */
-function rootHandle(tree: TreeView): NodeHandle {
-    const words = tree.words;
+function rootHandle(tree: NodeView): NodeHandle {
     let root = 0;
-    while (words[root * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.rightIndex] === GPU_LAYOUT_EMPTY_CHILD) {
-        const base = root * GPU_LAYOUT_NODE_WORDS;
-        if (words[base + GPU_LAYOUT_NODE_WORD.leftCount] > 0) return root * 2;
-        root = words[base + GPU_LAYOUT_NODE_WORD.leftIndex];
+    while (!hasRightChild(tree, root)) {
+        if (slotCount(tree, root * 2) > 0) return root * 2;
+        root = slotIndex(tree, root * 2);
     }
     return -(root + 1);
 }
 
 /** Triangles in a handle's leaf; 0 for an inner node. */
-function handleCount(tree: TreeView, handle: NodeHandle): number {
+function handleCount(tree: NodeView, handle: NodeHandle): number {
     if (handle < 0) return 0;
-    return tree.words[(handle >> 1) * GPU_LAYOUT_NODE_WORDS + ((handle & 1) === 0 ? GPU_LAYOUT_NODE_WORD.leftCount : GPU_LAYOUT_NODE_WORD.rightCount)];
+    return slotCount(tree, handle);
 }
 
 /** A leaf's first tree position, or an inner node's node index. */
-function handleIndex(tree: TreeView, handle: NodeHandle): number {
+function handleIndex(tree: NodeView, handle: NodeHandle): number {
     if (handle < 0) return -handle - 1;
-    return tree.words[(handle >> 1) * GPU_LAYOUT_NODE_WORDS + ((handle & 1) === 0 ? GPU_LAYOUT_NODE_WORD.leftIndex : GPU_LAYOUT_NODE_WORD.rightIndex)];
+    return slotIndex(tree, handle);
 }
 
 /** An inner node's right child, or -1 when it has none (then never overlapping). */
-function rightChild(tree: TreeView, node: number): NodeHandle {
-    return tree.words[node * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.rightIndex] === GPU_LAYOUT_EMPTY_CHILD ? -1 : node * 2 + 1;
+function rightChild(tree: NodeView, node: number): NodeHandle {
+    return hasRightChild(tree, node) ? node * 2 + 1 : -1;
 }
 
-function readHandleBox(tree: TreeView, handle: NodeHandle, out: Float64Array): Float64Array {
+function readHandleBox(tree: NodeView, handle: NodeHandle, out: Float64Array): Float64Array {
     if (handle < 0) {
         for (let i = 0; i < 6; i++) out[i] = tree.bounds[i];
         return out;
     }
-    const base = (handle >> 1) * GPU_LAYOUT_NODE_WORDS + ((handle & 1) === 0 ? GPU_LAYOUT_NODE_WORD.leftMin : GPU_LAYOUT_NODE_WORD.rightMin);
-    const floats = tree.floats;
-    out[0] = floats[base];
-    out[1] = floats[base + 1];
-    out[2] = floats[base + 2];
-    out[3] = floats[base + 4];
-    out[4] = floats[base + 5];
-    out[5] = floats[base + 6];
+    readSlotBox(tree, handle, out);
     return out;
 }
 
@@ -2342,7 +2589,7 @@ function readHandleBox(tree: TreeView, handle: NodeHandle, out: Float64Array): F
  * tests (three's `Box3.applyMatrix4` and `intersectsBox`) and the depth
  * bookkeeping are three-mesh-bvh's, including the depth it passes on a switch.
  */
-function dualTraverse(treeA: TreeView, treeB: TreeView, matrix2to1: ArrayLike<number>, report: RangesReport): boolean {
+function dualTraverse(treeA: NodeView, treeB: NodeView, matrix2to1: ArrayLike<number>, report: RangesReport): boolean {
     const inverse = new BvhMatrix4();
     invertMatrix(matrix2to1, inverse);
     const matrix1to2 = inverse.elements;
@@ -2353,14 +2600,14 @@ function dualTraverse(treeA: TreeView, treeB: TreeView, matrix2to1: ArrayLike<nu
     const right2 = new Float64Array(6);
     const pool: Float64Array[] = [];
     const take = (): Float64Array => pool.pop() ?? new Float64Array(6);
-    const overlaps = (box: Float64Array, tree: TreeView, handle: NodeHandle, scratch: Float64Array): boolean => handle >= 0 && boxArraysIntersect(box, readHandleBox(tree, handle, scratch));
+    const overlaps = (box: Float64Array, tree: NodeView, handle: NodeHandle, scratch: Float64Array): boolean => handle >= 0 && boxArraysIntersect(box, readHandleBox(tree, handle, scratch));
 
     /** Switches trees: `box` (node `from` of tree2, in tree1's space) against node1's children, descending tree1. */
     const descendOther = (
         from: NodeHandle,
         node1: NodeHandle,
-        tree1: TreeView,
-        tree2: TreeView,
+        tree1: NodeView,
+        tree2: NodeView,
         m2to1: ArrayLike<number>,
         m1to2: ArrayLike<number>,
         depth1: number,
@@ -2382,8 +2629,8 @@ function dualTraverse(treeA: TreeView, treeB: TreeView, matrix2to1: ArrayLike<nu
     const walk = (
         node1: NodeHandle,
         node2: NodeHandle,
-        tree1: TreeView,
-        tree2: TreeView,
+        tree1: NodeView,
+        tree2: NodeView,
         m2to1: ArrayLike<number>,
         m1to2: ArrayLike<number>,
         depth1: number,

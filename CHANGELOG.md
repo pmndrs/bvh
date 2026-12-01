@@ -5,6 +5,11 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **`nodeFormat: 'quantized'` on CPU trees** (`CpuMeshBvh` and `/three`'s `computeBoundsTree`, `MeshBVH` and worker;
+  off by default): 32-byte nodes instead of 64. With `corners: 'positions'` Sponza's tree is 191.8 MiB instead of
+  284.4 (3.8x three-mesh-bvh's instead of 5.6x). Every query gives the 64-byte tree's answer; on an Apple M5 raycasts
+  and box queries are level, closest point 0.91-1.03x, sphere queries 0.87-0.93x, and a refit takes 1.4-1.6x the time.
+  `traverse` and `shapecast` callbacks see boxes rounded outward onto the mesh's grid.
 - **`/three` trees read the geometry's positions**: `computeBoundsTree`, `new BvhBoundsTree` / `MeshBVH`,
   `GenerateMeshBvhWorker.generate` and `MeshBVH.deserialize` of three-mesh-bvh's data now build trees with
   `corners: 'positions'`: 16 bytes per triangle instead of a 48-byte copy of its corners (Sponza 284.4 MiB instead of

@@ -203,6 +203,13 @@ export interface BvhBoundsTreeOptions {
      */
     readonly corners?: CpuMeshBvhCorners;
     /**
+     * How the tree keeps its nodes (`CpuMeshBvh`'s option): `'f32'` (the
+     * default, 64 bytes per node) or `'quantized'` (32 bytes per node, boxes a
+     * little looser). The answers are the same; a refit takes about 1.4 times
+     * as long, and the boxes `shapecast` hands out are the looser ones.
+     */
+    readonly nodeFormat?: 'f32' | 'quantized';
+    /**
      * A tree already built for this geometry, in our layout (from `generate`,
      * a worker pool or `deserializeLayout`): the build is skipped. It must
      * hold the geometry's triangles, numbered in index order. Records or
@@ -516,8 +523,8 @@ export class BvhBoundsTree extends CpuMeshBvh<BvhBoundsTreeHit> {
             corners ??= 'positions';
             layout = CpuMeshBvh.buildLayout(input, builder, { ...buildOptions, corners });
         }
-        super(layout, { source: input, corners });
-        this.buildOptions = { ...buildOptions, corners };
+        super(layout, { source: input, corners, nodeFormat: options.nodeFormat });
+        this.buildOptions = { ...buildOptions, corners, nodeFormat: options.nodeFormat };
         this.builder = options.builder ?? null;
         this.geometry = geometry;
         this.position = snapshot.position;

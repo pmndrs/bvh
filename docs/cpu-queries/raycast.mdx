@@ -23,7 +23,10 @@ Other ways to get one:
 - `generateCpuMeshBvh(pool, input)` from `@pmndrs/bvh/worker`, off the main thread;
 - `CpuMeshBvh.deserialize(bytes)` ([Serialization](/serialization/serialization-and-baking)).
 
-Quantized trees are decoded to 64-byte `f32` nodes when the tree is made. Triangles are 48-byte records by default
+Nodes are 64 bytes each; a quantized layout is decoded to them when the tree is made. Pass `nodeFormat: 'quantized'`
+(constructor, `build`, `create` or `deserialize`) to keep 32-byte nodes instead: the same answers from every query, a
+third less memory with `corners: 'positions'`, and a refit that takes about 1.4 times as long
+([memory](../performance/memory)). Triangles are 48-byte records by default
 (indexed trees are expanded to them), each a copy of its corners. To keep 16 bytes per triangle instead, pass
 `corners: 'positions'` (to the constructor, `build` or `create`; it needs `source`): the tree keeps indexed triangles
 (tinybvh writes them, a records tree is converted) and reads every corner from `source.positions` by reference. Every

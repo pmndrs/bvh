@@ -12,11 +12,13 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { GPU_LAYOUT_TRIANGLE_BYTES, GPU_LAYOUT_TRIANGLE_WORD, TRIANGLE_FLAG_FLIP_FRONT_FACE } from '../gpu-layout.ts';
 import { buildLbvhOnCpu } from '../lbvh-cpu.ts';
 import type { MeshInput } from '../mesh-input.ts';
+import { quantizeNodes } from '../quantized-nodes.ts';
 import { createTinyBvhBuilder, type TinyBvhBuilder } from '../tinybvh.ts';
 import { createCpuTracer, type CpuTracer } from '../trace/cpu-traversal.ts';
 import { createRandom, randomTriangleSoup, randomUnitVector, tessellatedQuad } from '../trace/oracle-fixtures.ts';
 import { buildTopLevel, IDENTITY_TRANSFORM } from '../trace/top-level.ts';
 import { CpuMeshBvh, type BvhRayIntersection, type BvhTriangleAccept } from './cpu-mesh-bvh.ts';
+import { createMeshRayWalk } from './mesh-ray-walk.ts';
 
 let builder: TinyBvhBuilder;
 beforeAll(async () => {
@@ -26,11 +28,13 @@ beforeAll(async () => {
 type Vec3 = readonly [number, number, number];
 
 /** What `intersectRay` ran before the walk: `createCpuTracer` over one identity instance. */
-function reference(tree: CpuMeshBvh, mesh: MeshInput, positions: boolean) {
-    const topLevel = buildTopLevel([{ instanceIndex: 0, nodeOffset: 0, triangleOffset: 0, meshBounds: tree.layout.bounds, objectToWorld: IDENTITY_TRANSFORM }]);
+function reference(tree: CpuMeshBvh, mesh: MeshInput, positions: boolean, quantizedNodes?: ArrayBuffer) {
+    // A quantized tree's root is the slot after its frame.
+    const topLevel = buildTopLevel([{ instanceIndex: 0, nodeOffset: quantizedNodes ? 1 : 0, triangleOffset: 0, meshBounds: tree.layout.bounds, objectToWorld: IDENTITY_TRANSFORM }]);
+    const nodes = quantizedNodes ? { nodes: quantizedNodes, nodeFormat: 'quantized' as const } : { nodes: tree.layout.nodes };
     const scene = positions
-        ? { nodes: tree.layout.nodes, triangles: tree.layout.triangles, topLevel, triangleLeaves: 'indexed' as const, positions: mesh.positions, positionLayout: 'packed' as const }
-        : { nodes: tree.layout.nodes, triangles: tree.layout.triangles, topLevel };
+        ? { ...nodes, triangles: tree.layout.triangles, topLevel, triangleLeaves: 'indexed' as const, positions: mesh.positions, positionLayout: 'packed' as const }
+        : { ...nodes, triangles: tree.layout.triangles, topLevel };
     let accept: BvhTriangleAccept | null = null;
     let collect: BvhRayIntersection[] | null = null;
     const closest: CpuTracer = createCpuTracer(scene, { indexedWithoutHeaders: positions });
@@ -186,7 +190,52 @@ describe('the mesh ray walk is createCpuTracer bit for bit', () => {
         // The cases do hit things.
         expect(compared).toBeGreaterThan(5000);
         expect(hits).toBeGreaterThan(5000);
-    });
+        // The reference tracer is slow, and slower still beside the other files on a busy machine.
+    }, 120_000);
+
+    it('on quantized nodes: the planes the reference decodes, so its hits', () => {
+        let hits = 0;
+        for (const [name, mesh, tree, positions, extent] of cases()) {
+            const nodes = quantizeNodes(tree.layout).nodes;
+            const want = reference(tree, mesh, positions, nodes);
+            const topLevel = buildTopLevel([{ instanceIndex: 0, nodeOffset: 1, triangleOffset: 0, meshBounds: tree.layout.bounds, objectToWorld: IDENTITY_TRANSFORM }]);
+            const walk = createMeshRayWalk({
+                nodes,
+                quantized: true,
+                triangles: tree.layout.triangles,
+                indexed: positions,
+                cornerFloats: positions ? mesh.positions : new Float32Array(tree.layout.triangles),
+                topLevel: topLevel.buffer,
+            })!;
+            expect(walk, name).not.toBeNull();
+            const got = (origin: Vec3, direction: Vec3, tMin: number, tMax: number, firstHitOnly: boolean, accept: BvhTriangleAccept | null, side: number): BvhRayIntersection[] => {
+                if (!firstHitOnly) {
+                    const all: BvhRayIntersection[] = [];
+                    walk.trace(origin[0], origin[1], origin[2], direction[0], direction[1], direction[2], tMin, tMax, side, accept, all);
+                    return all;
+                }
+                const hit = walk.trace(origin[0], origin[1], origin[2], direction[0], direction[1], direction[2], tMin, tMax, side, accept, null);
+                return hit ? [{ t: walk.hitT, triangle: walk.hitTriangle, u: walk.hitU, v: walk.hitV, frontFace: walk.hitFrontFace }] : [];
+            };
+            const odd: BvhTriangleAccept = (triangle) => (triangle & 1) === 1;
+            rays(mesh, 5, extent).forEach(({ origin, direction }, index) => {
+                const label = `${name}, ray ${index}`;
+                const all = want(origin, direction, 0, Infinity, false, null, 2);
+                hits += all.length;
+                expectSameHits(got(origin, direction, 0, Infinity, false, null, 2), all, `${label}, all`);
+                for (const side of [0, 1, 2]) expectSameHits(got(origin, direction, 0, Infinity, true, null, side), want(origin, direction, 0, Infinity, true, null, side), `${label}, closest, side ${side}`);
+                expectSameHits(got(origin, direction, 0, Infinity, true, odd, 2), want(origin, direction, 0, Infinity, true, odd, 2), `${label}, closest, accept`);
+                const ts = all.map((hit) => hit.t).sort((a, b) => a - b);
+                const windows: [number, number][] = [[-5, 5], [NaN, Infinity], [-0, 0]];
+                if (ts.length > 0) windows.push([0, ts[0]], [ts[0], Infinity], [ts[0], ts[0]]);
+                for (const [tMin, tMax] of windows) {
+                    expectSameHits(got(origin, direction, tMin, tMax, true, null, 2), want(origin, direction, tMin, tMax, true, null, 2), `${label}, closest in [${tMin}, ${tMax}]`);
+                    expectSameHits(got(origin, direction, tMin, tMax, false, null, 2), want(origin, direction, tMin, tMax, false, null, 2), `${label}, all in [${tMin}, ${tMax}]`);
+                }
+            });
+        }
+        expect(hits).toBeGreaterThan(5000);
+    }, 120_000);
 
     it('a ray cast from inside accept gets the same answer, and the outer ray is not disturbed', () => {
         const mesh = randomTriangleSoup(createRandom(3), 400, 4, 1.5);

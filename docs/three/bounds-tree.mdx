@@ -96,6 +96,7 @@ options:
 | `onProgress` | Called with 0 before the build and 1 after it: tinybvh builds in one call. |
 | `verbose`, `useSharedArrayBuffer` | Accepted and ignored. |
 | `range` | Throws: the tree holds every triangle, and raycasts follow the draw range. |
+| `nodeFormat` (ours) | `'f32'` (default): 64-byte nodes. `'quantized'`: 32-byte nodes, a third less tree memory, the same answers; a refit takes about 1.4 times as long and `shapecast` sees slightly looser boxes ([memory](../performance/memory)). |
 | `corners` (ours) | `'positions'` (default for a tree built here): corners read from the geometry's positions. `'records'`: a 48-byte copy per triangle. A `layout` or file keeps the format it is in unless this is set. |
 | `builder`, `layout`, `snapshot` (ours) | A tinybvh builder to use; a tree already built for this geometry; the geometry's versions when that build started (`snapshotGeometry`). |
 
