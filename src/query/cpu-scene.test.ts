@@ -173,3 +173,71 @@ describe('CpuSceneBvh', () => {
         expect(found).toBeGreaterThan(300);
     });
 });
+
+describe('CpuSceneBvh.refitInstances', () => {
+    const build = (geometries: MeshGeometry[], instances: TraceSceneInstance[]) => CpuSceneBvh.build(geometries, instances, (geometry) => buildMeshBvhWithTinyBvh(geometry, tinyBvh));
+    const sameAnswers = (refitted: CpuSceneBvh, rebuilt: CpuSceneBvh, random: () => number, label: string): number => {
+        let hits = 0;
+        for (let i = 0; i < 150; i++) {
+            const ray = randomRay(random);
+            const mask = i % 4 === 0 ? 0x02 : 0xff;
+            const want = rebuilt.raycast(ray, { mask });
+            // The same hits bit for bit; two trees may meet equal-t hits in another order.
+            const key = (hit: { t: number; instance: number; triangle: number }) => `${hit.t} ${hit.instance} ${hit.triangle}`;
+            expect(refitted.raycast(ray, { mask }).map(key).sort(), `${label}, ray ${i}`).toEqual(want.map(key).sort());
+            expect(refitted.raycast(ray, { mask, firstHitOnly: true })[0]?.t, `${label}, ray ${i}, closest`).toBe(rebuilt.raycast(ray, { mask, firstHitOnly: true })[0]?.t);
+            hits += want.length;
+            const centre = [0, 1, 2].map(() => (random() - 0.5) * 24);
+            const half = 1 + random() * 6;
+            const box = [centre[0] - half, centre[1] - half, centre[2] - half, centre[0] + half, centre[1] + half, centre[2] + half];
+            expect(refitted.intersectsBox(box).sort((a, b) => a - b), `${label}, box ${i}`).toEqual(rebuilt.intersectsBox(box).sort((a, b) => a - b));
+            const planes = [1, 0, 0, -box[0], -1, 0, 0, box[3], 0, 1, 0, -box[1], 0, -1, 0, box[4]];
+            expect(refitted.intersectsFrustum(planes, { mask }).sort((a, b) => a - b), `${label}, frustum ${i}`).toEqual(rebuilt.intersectsFrustum(planes, { mask }).sort((a, b) => a - b));
+        }
+        return hits;
+    };
+
+    it('writes what a build writes when nothing moved, and answers as a rebuild after every instance moved', () => {
+        const { random, geometries, instances } = makeScene(41);
+        for (const first of ['constructor', 'setInstances'] as const) {
+            const scene = build(geometries, instances);
+            if (first === 'setInstances') scene.setInstances(instances);
+            const before = new Uint8Array(scene.scene.topLevel.buffer).slice();
+            expect(scene.refitInstances(instances), first).toBe(true);
+            expect(new Uint8Array(scene.scene.topLevel.buffer), first).toEqual(before);
+
+            let hits = 0;
+            let current = instances;
+            for (const [round, extent] of [[0, 12], [1, 30], [2, 3]] as const) {
+                // New transforms (mirrors too), and masks and materials changed with them.
+                current = current.map((instance, i) => ({ ...instance, objectToWorld: randomAffine(random, { extent, mirror: true }), mask: (i + round) % 5 === 0 ? 0x02 : 0x01 }));
+                expect(scene.refitInstances(current), `${first}, round ${round}`).toBe(true);
+                hits += sameAnswers(scene, build(geometries, current), random, `${first}, round ${round}`);
+            }
+            expect(hits).toBeGreaterThan(50);
+        }
+    });
+
+    it('rebuilds, and says so, when the instances that can be hit changed; throws before writing', () => {
+        const { random, geometries, instances } = makeScene(43);
+        const scene = build(geometries, instances);
+        const changes: [string, TraceSceneInstance[]][] = [
+            ['one hidden', instances.map((instance, i) => (i === 3 ? { ...instance, visible: false } : instance))],
+            ['one shown', instances.map((instance) => ({ ...instance, visible: true }))],
+            ['one flattened', instances.map((instance, i) => (i === 5 ? { ...instance, visible: true, objectToWorld: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] } : { ...instance, visible: true }))],
+            ['one removed', instances.slice(0, -1)],
+            ['one swapped for a hidden one', instances.map((instance, i) => (i === 7 ? { ...instance, visible: true } : i === 8 ? { ...instance, visible: false } : instance))],
+        ];
+        for (const [name, changed] of changes) {
+            expect(scene.refitInstances(changed), name).toBe(false);
+            sameAnswers(scene, build(geometries, changed), random, name);
+            // The rebuilt top level refits again.
+            expect(scene.refitInstances(changed), name).toBe(true);
+        }
+        const last = changes[changes.length - 1][1];
+        const before = new Uint8Array(scene.scene.topLevel.buffer).slice();
+        expect(() => scene.refitInstances(last.map((instance, i) => (i === 20 ? { ...instance, mask: 0x1ff } : { ...instance, objectToWorld: randomAffine(random, { extent: 5 }) })))).toThrow();
+        expect(() => scene.refitInstances(last.map((instance, i) => (i === 20 ? { ...instance, meshIndex: 9 } : instance)))).toThrow(/refitInstances/);
+        expect(new Uint8Array(scene.scene.topLevel.buffer)).toEqual(before);
+    });
+});

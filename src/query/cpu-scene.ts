@@ -25,7 +25,7 @@ import { INSTANCE_RECORD_WORDS, INSTANCE_WORD, INSTANCE_MASK_SHIFT, NODE_WORD, B
 import { BVH_CONTAINED, type BvhTraverseCallbacks } from './cpu-mesh-bvh.ts';
 import { BvhBox3, type BvhBox3Like } from './shapes.ts';
 import { assembleTraceScene, type TraceSceneData, type TraceSceneInstance } from '../trace/scene-assembly.ts';
-import { buildTopLevel, type TraceInstance } from '../trace/top-level.ts';
+import { buildTopLevel, refitTopLevel, type TraceInstance } from '../trace/top-level.ts';
 import type { TraceRay } from '../trace/rays.ts';
 import type { SahBuildOptions } from '../trace/sah-builder.ts';
 
@@ -101,6 +101,8 @@ export class CpuSceneBvh {
     private tracer: CpuTracer;
     private accept: CpuSceneRaycastOptions['accept'] | null = null;
     private collect: CpuSceneHit[] | null = null;
+    /** The top level's record order names positions in the caller's instance array (so {@link refitInstances} can use it). */
+    private refittable: boolean;
 
     /**
      * Places `meshes` (any builder's trees, records) and `instances` in one
@@ -115,6 +117,8 @@ export class CpuSceneBvh {
         this.current = assembleTraceScene(meshes, instances, topLevelOptions, { nodeFormat: 'f32' });
         this.view = viewOf(this.current);
         this.tracer = this.makeTracer();
+        // The first top level's record order names the caller's instances unless statics were merged into groups.
+        this.refittable = (this.current.mergedGroups?.length ?? 0) === 0;
     }
 
     /** Builds each mesh with `build` (tinybvh's `buildMeshBvhWithTinyBvh`, say) and places the instances. */
@@ -134,10 +138,37 @@ export class CpuSceneBvh {
 
     /** New transforms, visibility, masks or materials for the same meshes: rebuilds the top level only. */
     setInstances(instances: readonly TraceSceneInstance[]): void {
+        const topLevel = buildTopLevel(this.placed(instances, 'setInstances'), this.topLevelOptions);
+        this.current = { ...this.current, topLevel, requiredStackSize: topLevel.maxDepth + 1 + this.current.maxMeshDepth };
+        this.view = viewOf(this.current);
+        this.tracer = this.makeTracer();
+        this.refittable = true;
+    }
+
+    /**
+     * As {@link setInstances} for instances that only moved (three-mesh-bvh's
+     * `ObjectBVH.refit`): the top level keeps its shape, every record is
+     * written again and every box recomputed in place, at a fraction of a
+     * rebuild's time. `instances` is the array the top level was last built
+     * from, in the same order, with new transforms, masks or materials. If
+     * the instances that can be hit changed (one hidden, shown, added,
+     * removed, or no longer invertible) it rebuilds instead and returns
+     * false. Queries answer exactly as after a rebuild; after large moves the
+     * boxes overlap more and walks slow down, so call {@link setInstances}
+     * then.
+     */
+    refitInstances(instances: readonly TraceSceneInstance[]): boolean {
+        if (this.refittable && refitTopLevel(this.current.topLevel, this.placed(instances, 'refitInstances'))) return true;
+        this.setInstances(instances);
+        return false;
+    }
+
+    /** `instances` as the top level takes them: each with its mesh's place in the scene's buffers. */
+    private placed(instances: readonly TraceSceneInstance[], where: string): TraceInstance[] {
         const placements = this.current.meshes;
-        const traced = instances.map((instance): TraceInstance => {
+        return instances.map((instance): TraceInstance => {
             const mesh = this.meshes[instance.meshIndex];
-            if (!mesh) throw new RangeError(`CpuSceneBvh.setInstances: instance ${instance.instanceIndex} uses mesh ${instance.meshIndex}, which does not exist`);
+            if (!mesh) throw new RangeError(`CpuSceneBvh.${where}: instance ${instance.instanceIndex} uses mesh ${instance.meshIndex}, which does not exist`);
             return {
                 instanceIndex: instance.instanceIndex,
                 nodeOffset: placements[instance.meshIndex].nodeOffset,
@@ -150,10 +181,6 @@ export class CpuSceneBvh {
                 material: instance.material,
             };
         });
-        const topLevel = buildTopLevel(traced, this.topLevelOptions);
-        this.current = { ...this.current, topLevel, requiredStackSize: topLevel.maxDepth + 1 + this.current.maxMeshDepth };
-        this.view = viewOf(this.current);
-        this.tracer = this.makeTracer();
     }
 
     /** Every hit along the ray (sorted by `t`), or the closest with `firstHitOnly`. */
