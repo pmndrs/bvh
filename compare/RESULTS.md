@@ -10,6 +10,32 @@ BVH_PAGE_QUERY='scene=sponza&full' pnpm examples:smoke --filter compare-gpu --js
 BVH_PAGE_QUERY='scene=sponza&full&nodeFormat=f32' pnpm examples:smoke --filter compare-gpu --gpu nvidia   # ours on f32 nodes (the default before 2026-11-13)
 ```
 
+## CPU: the full M5 run, and three branches after it (Apple M5, 2026-12-01)
+
+**`pnpm compare:node`, full, on `cpu-ray-walk` (`d28c180`).** Run from a clean worktree; a failed start of the same run had ended two minutes earlier, so the knot's first rows may carry some of its load. Every answer agreed except Babylon's known ones. Ours (the adapter's records tree) over three-mesh-bvh SAH, rates; above 1, ours is faster:
+
+| Scene | first, outside | first, inside | all, outside | all, inside | box | sphere | closest point |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Knot | 2.26 | 2.44 | 1.90 | 2.16 | 2.29 | 0.86 | 1.88 |
+| Furnished room | 5.02 | 3.41 | 2.35 | 2.37 | 2.83 | 1.54 | 1.88 |
+| Sponza | 3.82 | 3.62 | 2.07 | 1.67 | 2.54 | 0.98 | 2.55 |
+
+`corners: 'positions'` ran at 0.90-1.02x the records tree's rates (closest point on the room 0.77x). Refit, ms, records / positions / three-mesh-bvh SAH: knot 2.65 / 3.02 / 2.63, room 7.60 / 5.54 / 7.31, Sponza 191 / 135 / 164. Scene trees, update: ours 19.4 ms against `ObjectBVH`'s 6.79 at 10,000 objects, 236 against 105 at 100,000 (ours rebuilt; see below).
+
+**32-byte nodes** (branch `cpu-quantized-nodes`, `nodeFormat: 'quantized'`, off by default). Memory with `corners: 'positions'`: knot 4.9 to 3.3 MiB, room 11.8 to 8.2, Sponza 284.4 to 191.8 (3.8x three-mesh-bvh SAH's 50.6). Quantized over 64-byte in one process, rounds interleaved: raycasts 0.96-1.19x, box 0.98-1.02x, closest point 0.91-1.03x, sphere 0.87-0.93x (before the flat walk below), refit 1.4-1.6x the time. Same answers. The 64-byte path against `cpu-ray-walk` in one process: 0.93-1.05x over every query and scene, which is the noise of that harness.
+
+**Smaller items** (branch `cpu-small-queries`), each against `cpu-ray-walk` in one process, `corners: 'positions'`:
+
+| Scene | `raycastFirst`, outside | `raycastFirst`, inside | `intersectsSphere` |
+| --- | ---: | ---: | ---: |
+| Knot | 1.08x | 1.09x | 2.97x |
+| Furnished room | 1.25x | 1.12x | 4.00x |
+| Sponza | 1.04x | 1.05x | 2.84x |
+
+**Scene refit** (`CpuSceneBvh.refitInstances`; the compare adapter `ours-refit`), 20 frames in which every object moves, median update: 3.18 ms at 10,000 objects (our rebuild 19.8, `ObjectBVH` 9.57, bvh.js 25.6) and 69.7 ms at 100,000 (269, 125, 768). Frustum, box and ray answers after the motion agree with the rebuilt tree. Query rates on the refitted tree after long motion are not measured.
+
+None of this has run on the i9 or in Chrome.
+
 ## CPU ray walk and the three default (Apple M5, 2026-12-01)
 
 Two CPU changes, measured on the M5 only (Node 22). The i9 and Chrome tables below are from before both (WINDOWS-RUNBOOK section 16 asks for the re-run).

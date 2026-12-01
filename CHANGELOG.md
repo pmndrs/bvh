@@ -5,6 +5,13 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **`CpuSceneBvh.refitInstances(instances)`**: for instances that only moved, the top level keeps its shape and its
+  records and boxes are rewritten in place (three-mesh-bvh's `ObjectBVH.refit`). Apple M5: 3.2 ms against 19.8 ms for
+  `setInstances` at 10,000 objects, 70 ms against 269 ms at 100,000. It rebuilds and returns `false` when the set of
+  instances that can be hit changed. `refitTopLevel` is the function under it.
+- **`CpuMeshBvh.intersectsSphere` walks the tree directly** in place of a shapecast with callbacks: 2.8-4.0x the rate
+  on an Apple M5, the same answers.
+- **`CpuMeshBvh.raycastFirst` builds its one hit directly**, without a hit list: 1.04-1.25x the rate on an Apple M5.
 - **`nodeFormat: 'quantized'` on CPU trees** (`CpuMeshBvh` and `/three`'s `computeBoundsTree`, `MeshBVH` and worker;
   off by default): 32-byte nodes instead of 64. With `corners: 'positions'` Sponza's tree is 191.8 MiB instead of
   284.4 (3.8x three-mesh-bvh's instead of 5.6x). Every query gives the 64-byte tree's answer; on an Apple M5 raycasts
