@@ -472,7 +472,7 @@ describe('SceneTreesObject3DSync', () => {
         return { trees, frame };
     }
 
-    it('with merged static content (real SceneTrees): new users of a merged-away mesh get it again, and merged objects are kept with one warning', async () => {
+    it('with merged static content (real SceneTrees): new users of a merged-away mesh reuse it, and merged objects are kept with one warning', async () => {
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
         const { trees, frame } = await mergingTrees();
         const root = new Group();
@@ -495,9 +495,14 @@ describe('SceneTreesObject3DSync', () => {
         const c = a.clone();
         root.add(b, c);
         root.updateMatrixWorld(true);
+        const meshes = trees.counts.meshes;
         const counts = sync.sync();
-        expect(counts).toMatchObject({ added: 2, meshesAdded: 1, removed: 0, skipped: 0 });
+        // The merged-away mesh is used again (SceneTrees builds it a tree from the geometry it kept): no second mesh of
+        // the same geometry (before 2026-12 the sync added one, and the merged-away mesh stayed, holding its geometry).
+        expect(counts).toMatchObject({ added: 2, meshesAdded: 0, removed: 0, skipped: 0 });
+        expect(trees.counts.meshes).toBe(meshes);
         const bHandle = [...Array(64).keys()].find((handle) => sync.sourceOf(handle)?.object === b)!;
+        expect(sync.sourceOf(bHandle)!.mesh).toBe(sync.sourceOf(aHandle)!.mesh);
         expect(trees.meshStatus(sync.sourceOf(bHandle)!.mesh).mergedInto).toBeNull();
         b.position.x = 4;
         root.updateMatrixWorld(true);

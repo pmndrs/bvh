@@ -1519,7 +1519,10 @@ export class SceneTrees {
     /**
      * Adds a mesh. Its trees are built from the next {@link update}. The
      * geometry is read then (and copied into the worker, unless
-     * `transferGeometry`). Returns the mesh's handle.
+     * `transferGeometry`). Returns the mesh's handle. A mesh whose only
+     * instance merges (`mergeStaticInstances`) keeps the arrays, by reference,
+     * while it is merged away, and builds its own tree from them when that
+     * instance leaves its group: don't change them until then.
      */
     addMesh(geometry: MeshGeometry, options: SceneMeshOptions = {}): number {
         this.checkLive();

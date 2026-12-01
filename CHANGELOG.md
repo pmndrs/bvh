@@ -42,7 +42,12 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
   its group's switch. `whenBuilt` waits for a group's next version that can start. Merged groups' world-space
   geometry stays on the CPU (a regroup slices it): a records scene's group geometry is copied into tinybvh's worker
   instead of moved, which keeps it on the main thread with `refine: true` or without `subgroups`; an indexed scene's
-  welded copy (with flags of its own) still moves. Merged-away meshes keep their geometry.
+  welded copy (with flags of its own) still moves. **Merged-away meshes keep the caller's arrays by reference** and read
+  them when their instance leaves, perhaps long after the first update: don't change or reuse those arrays while the
+  mesh is merged away (copying them would cost a second copy of the merged geometry, about 100 MB on Sponza). A group's
+  version stays on the main thread: about 23-27 bytes per triangle plus 12 per vertex (170-190 MB for Sponza's group),
+  two versions while a regroup builds. `/three`'s sync now reuses a merged-away mesh for a new object of its geometry
+  (it added a second mesh, and the first kept its geometry for good).
 - **Merged static instances through an instance source**: `SceneTrees` with an `instanceSource` merges static
   instances when asked (`mergeStaticInstances: true`; it stays off by default with a source, and no longer throws).
   The source's snapshot marks static slots in a new optional `static` array. The GPU top level keeps the merged
