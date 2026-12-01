@@ -9,7 +9,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createFakeGpu, type FakeBuffer } from '../../tests/support/fake-gpu.ts';
 import { HOST_INSTANCE_SOURCE_STAND_IN, HOST_INSTANCE_SOURCE_WGSL, HostInstanceTable } from '../../tests/support/host-instance-table.ts';
-import { gatherSourceStandIn, gatherStandIn } from '../../tests/support/top-level-gather.ts';
+import { gatherMergedRecordsStandIn, gatherSourceStandIn, gatherStandIn } from '../../tests/support/top-level-gather.ts';
 import { INSTANCE_FLAG, INSTANCE_MASK_SHIFT, MATERIAL_SHIFT, INSTANCE_RECORD_WORDS, INSTANCE_WORD, TOP_HEADER_WORD, TOP_LEVEL_HEADER_WORDS } from '../gpu-layout.ts';
 import { createRandom, randomAffine } from './oracle-fixtures.ts';
 import { MERGED_INSTANCE_INDEX } from './static-merge.ts';
@@ -467,6 +467,104 @@ describe('the GPU top level with an instance source', () => {
         await top.whenIdle();
         expect(frame).toThrow(/0 bind groups for its 1 layouts/);
         top.dispose();
+    });
+});
+
+describe('the GPU top level with an instance source and records of its own (mergedRecords)', () => {
+    it("compiles one kernel: only its two record reads differ, and the gather without them is the same text as before", () => {
+        const own = topLevelGatherWgsl();
+        const sourced = topLevelGatherWgsl(HOST_INSTANCE_SOURCE_WGSL);
+        const mixed = topLevelGatherWgsl(HOST_INSTANCE_SOURCE_WGSL, { mergedRecords: true });
+        // The option needs a source: without one it changes nothing.
+        expect(topLevelGatherWgsl(undefined, { mergedRecords: true })).toBe(own);
+        expect(topLevelGatherWgsl(HOST_INSTANCE_SOURCE_WGSL, { mergedRecords: false })).toBe(sourced);
+        const kernel = (wgsl: string) => wgsl.slice(wgsl.indexOf('@compute'));
+        expect(kernel(mixed)).toBe(kernel(own).replace('bvhGatherSourceInstance(slot)', 'bvhGatherRecordInstance(slot)').replace('bvhGatherSourceTransform(slot)', 'bvhGatherRecordTransform(slot)'));
+        expect(kernel(mixed)).not.toBe(kernel(own));
+        expect(mixed).toContain(HOST_INSTANCE_SOURCE_WGSL);
+        expect(mixed).toContain('@group(0) @binding(5) var<storage, read> bvhGatherInstances');
+        expect(mixed).toContain('@group(0) @binding(6) var<storage, read> bvhGatherMergedSources');
+        // Its own rows go into the record as integers too.
+        expect(mixed).not.toMatch(/bitcast<vec4f>\(bvhGatherInstances\[entryBase \+ [345]u\]\)/);
+        const declared = [...mixed.matchAll(/(?:var<[^>]+>|const|fn|struct)\s+([A-Za-z_]\w*)/g)].map((match) => match[1]).filter((name) => !name.startsWith('host'));
+        expect(declared.every((name) => /^(bvh|Bvh|BVH_)/.test(name))).toBe(true);
+    });
+
+    it('traces the source and its own records, empties a merged source slot with no new shape, and says which slots a shape holds', async () => {
+        const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhTopLevelGather: gatherMergedRecordsStandIn(HOST_INSTANCE_SOURCE_STAND_IN) } });
+        const host = new HostInstanceTable(gpu.device, 16);
+        const source = host.source();
+        const top = new GpuTopLevel(gpu.device, { buildIn: 'main', instanceSource: source, mergedRecords: true, qualityCheckIntervalMs: Infinity });
+        await top.prepare();
+        const frame = (changes: { instancesChanged?: boolean; instanceSetChanged?: boolean } = {}) => {
+            const encoder = gpu.createEncoder();
+            top.update(encoder, { deepestMesh: 1, ...changes });
+            gpu.submit(encoder);
+            return encoder as unknown as { commands: { dispatch?: { entryPoint: string } }[] };
+        };
+        const otherBounds = [-2, -2, -2, 2, 2, 2];
+        top.setMeshTree(0, { nodeOffset: 10, triangleOffset: 20, bounds: BOUNDS });
+        top.setMeshTree(1, { nodeOffset: 30, triangleOffset: 40, bounds: otherBounds });
+        host.write(0, { meshSlot: 0, instanceIndex: 7, objectToWorld: translation(0), material: 2 });
+        host.write(1, { meshSlot: 0, instanceIndex: 8, objectToWorld: translation(3), mask: 0x0f });
+        // Its own table: a merged group's record (slot 0), and the source's slot 1 is merged into it.
+        top.setInstance(0, { meshSlot: 1, instanceIndex: 0, objectToWorld: IDENTITY_TRANSFORM, merged: true, mask: 0x0f });
+        top.setSourceSlotMerged(1, true);
+        expect(top.inShape(0, 'own')).toBe(false);
+        frame({ instanceSetChanged: true });
+        await top.whenIdle();
+        // The arrived shape counts before it is swapped in: the next update uses it.
+        expect([top.inShape(0, 'source'), top.inShape(1, 'source'), top.inShape(0, 'own'), top.inShape(1, 'own'), top.inShape(2, 'source')]).toEqual([true, true, true, false, false]);
+        frame();
+        expect(top.instanceCount).toBe(3);
+        expect(top.inShape(0, 'own')).toBe(true);
+        const bytes = (top.buffer as unknown as FakeBuffer).bytes;
+        const recordOf = (instanceIndex: number) => {
+            for (let record = 0; record < top.instanceCount; record++) {
+                const words = new Uint32Array(bytes.buffer, (TOP_LEVEL_HEADER_WORDS + record * INSTANCE_RECORD_WORDS) * 4, INSTANCE_RECORD_WORDS);
+                if (words[INSTANCE_WORD.instanceIndex] === instanceIndex) return Array.from(words);
+            }
+            throw new Error(`no record for ${instanceIndex}`);
+        };
+        const cpu = buildTopLevel([
+            { instanceIndex: 7, nodeOffset: 10, triangleOffset: 20, meshBounds: BOUNDS, objectToWorld: translation(0), material: 2 },
+            { instanceIndex: 8, nodeOffset: 10, triangleOffset: 20, meshBounds: BOUNDS, objectToWorld: translation(3), mask: 0x0f },
+            { instanceIndex: MERGED_INSTANCE_INDEX, nodeOffset: 30, triangleOffset: 40, meshBounds: otherBounds, objectToWorld: IDENTITY_TRANSFORM, merged: true, mask: 0x0f },
+        ]);
+        const cpuRecordOf = (instanceIndex: number) => {
+            for (let record = 0; record < 3; record++) {
+                const words = new Uint32Array(cpu.buffer, (TOP_LEVEL_HEADER_WORDS + record * INSTANCE_RECORD_WORDS) * 4, INSTANCE_RECORD_WORDS);
+                if (words[INSTANCE_WORD.instanceIndex] === instanceIndex) return Array.from(words);
+            }
+            throw new Error('missing');
+        };
+        expect(recordOf(7)).toEqual(cpuRecordOf(7));
+        expect(recordOf(MERGED_INSTANCE_INDEX)).toEqual(cpuRecordOf(MERGED_INSTANCE_INDEX));
+        // The merged source slot: an empty record (only its instance index), never entered.
+        expect(recordOf(8)).toEqual([...new Array(INSTANCE_WORD.instanceIndex).fill(0), 8, 0]);
+
+        // The slot leaves its group: traced from the next update, as the CPU top level writes it, with the same shape.
+        const shapes = top.counters.shapesBuilt;
+        top.setSourceSlotMerged(1, false);
+        expect(gathers(frame())).toBe(1);
+        expect(recordOf(8)).toEqual(cpuRecordOf(8));
+        expect(top.counters.shapesBuilt).toBe(shapes);
+        // Setting a bit twice changes nothing; slots past 2^31 - 1 have no record key.
+        top.setSourceSlotMerged(1, false);
+        expect(gathers(frame())).toBe(0);
+        expect(() => top.setSourceSlotMerged(2 ** 31, true)).toThrow(RangeError);
+        // Bits for slots past the first words grow the bitset (a buffer of its own, rebound).
+        top.setSourceSlotMerged(1000, true);
+        expect(top.isSourceSlotMerged(1000)).toBe(true);
+        expect(gathers(frame())).toBe(1);
+        top.dispose();
+        expect(gpu.buffers.filter((buffer) => buffer.label.includes('top level')).every((buffer) => buffer.destroyed)).toBe(true);
+
+        // Without mergedRecords, a source's top level keeps no table and refuses the bits.
+        const plain = new GpuTopLevel(gpu.device, { buildIn: 'main', instanceSource: host.source() });
+        expect(() => plain.setSourceSlotMerged(0, true)).toThrow(/mergedRecords/);
+        expect(() => plain.setInstance(0, { meshSlot: 0, instanceIndex: 0, objectToWorld: IDENTITY_TRANSFORM })).toThrow(/instanceSource/);
+        plain.dispose();
     });
 });
 

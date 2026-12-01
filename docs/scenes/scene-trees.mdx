@@ -247,7 +247,7 @@ const trees = await SceneTrees.create(device, {
 | `gpuMaxBatchBytes` | 256 MiB | [The build-peak cap](/builders/fallbacks-and-limits#the-build-peak-cap). `Infinity` turns it off. |
 | `workers` | a pool of its own | A `BvhWorkerPool` to share, or options for the one it makes (and disposes). The scene's own pool ends workers idle for 30 s (`SCENE_WORKER_IDLE_TIMEOUT_MS`) unless the options set `idleTimeoutMs`. |
 | `transferGeometry` | `false` | Move each mesh's arrays into the worker instead of copying them. |
-| `mergeStaticInstances` | `true` | [Merged static instances](/scenes/merged-static): instances added with `static: true` before the first update merge into world-space trees. Nothing else is touched. |
+| `mergeStaticInstances` | `true` (`false` with an `instanceSource`) | [Merged static instances](/scenes/merged-static): instances added with `static: true` (or marked `static` in a source's snapshot) before the first update merge into world-space trees. Nothing else is touched. |
 | `refine` | `false` | [GPU trees only](#gpu-trees-only): tinybvh builds just the meshes the GPU refuses, and the node buffer keeps no room for swaps. `true`: tinybvh builds every mesh too and its tree replaces the GPU's (the swap; the node buffer keeps an eighth more room for the swaps when GPU trees grow it). `holdRefinements: true` turns it on when it is left out. |
 | `holdRefinements` | `false` | tinybvh trees wait until `releaseRefinements()`, for tools that check a scene mid-swap. |
 | `gpuMaxDepth` | `GPU_TREE_MAX_DEPTH` (47) | Deeper trees are refused, keeping every tree within the walk's stack. |
@@ -311,7 +311,8 @@ GPU (an engine's scene copy, which its shading reads anyway) can have the top le
   every mesh as used: `whenBuilt` waits for each one's first tree, and every placed tree counts in the trace-stack
   check. `removeMesh` doesn't refuse a mesh your table still names (those instances get empty boxes, so rays skip
   them), and a later `addMesh` may reuse the handle.
-- Static instances don't merge: `mergeStaticInstances` is false, and `true` throws.
+- **Static instances** merge only when asked for (`mergeStaticInstances: true`; false by default with a source): your
+  snapshot marks them in its `static` array ([Merged static instances](/scenes/merged-static#through-an-instance-source)).
 
 {/* snippet: instance-source */}
 ```ts
@@ -344,8 +345,8 @@ device.queue.submit([encoder.finish()]);
 ```
 
 `snapshot()` returns flat arrays, one entry per instance: `slots` (what the WGSL is called with), `meshSlots`,
-`objectToWorld` (16 numbers each, column-major, best in doubles), `flags` (as the WGSL gives them) and
-`instanceIndices`. The top level inverts each transform in doubles for its own table; a table that inverts in `f32` on
+`objectToWorld` (16 numbers each, column-major, best in doubles), `flags` (as the WGSL gives them),
+`instanceIndices` and, optionally, `static` (non-zero for an instance that never moves). The top level inverts each transform in doubles for its own table; a table that inverts in `f32` on
 the GPU gives records a few ulps off those, which rays don't notice.
 
 ## What it holds

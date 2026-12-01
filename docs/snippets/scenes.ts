@@ -184,6 +184,16 @@ export async function mergedStatic(device: GPUDevice, room: readonly MeshGeometr
     return trees;
 }
 
+export async function mergedSource(device: GPUDevice, source: GpuTopLevelInstanceSource, firstFrame: GPUCommandEncoder): Promise<SceneTrees> {
+    // #region merged-source
+    // Your snapshot marks the slots that never move: snapshot().static[i] = 1 (the other arrays as before).
+    const trees = await SceneTrees.create(device, { instanceSource: source, mergeStaticInstances: true });
+    // The first update merges the static slots its snapshot holds (say the set changed, as for any new slot).
+    trees.update(firstFrame, { instanceSetChanged: true });
+    // #endregion
+    return trees;
+}
+
 export function deforming(trees: SceneTrees, character: MeshGeometry, skinnedPositions: GPUBuffer, indexBuffer: GPUBuffer, vertexCount: number): void {
     // #region deforming
     // bounds: a box every pose stays in (object space), kept by the top level. true: the rest pose's box.

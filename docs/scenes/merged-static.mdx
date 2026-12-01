@@ -48,7 +48,8 @@ triangle (RTX 3060 Laptop, Sponza and Bistro interior).
 Since merging is on by default, `static: true` now means "merged" for any instance whose mesh it doesn't share. Before
 2026-11-13 it changed nothing unless `mergeStaticInstances` was turned on. Check what you mark:
 
-- `SceneTrees`: moving, hiding, re-masking or removing a merged instance throws.
+- `SceneTrees`: moving, hiding, re-masking or removing a merged instance throws. With an instance source the scene
+  can't refuse your table's changes: a merged slot that moves or goes keeps being traced where it merged.
 - `SceneTreesObject3DSync` (`/three`): changes to a merged object (removal, new geometry, draw range, groups or
   materials) are skipped with one warning per object, and rays keep seeing it as merged.
 - `mergeStaticGeometry` (and `buildTraceScene`) throw if two static instances that would merge share an
@@ -87,6 +88,32 @@ exactly the same rays. On Sponza, steps per surface ray drop from 113.8 to 70.3,
 - **One batch.** A merged Sponza is one GPU batch of 5.7 million triangles, whatever the [build-peak cap](/builders/fallbacks-and-limits#the-build-peak-cap).
 - **Precision.** Merged triangles are stored in world space as f32. At 10 km from the origin the f32 step is about
   1 mm. Merge only what sits near the origin, or re-centre the world first.
+
+## Through an instance source
+
+A scene whose instances come from [your own instance table](/scenes/scene-trees#your-own-instance-table) merges too,
+when you ask for it (`mergeStaticInstances: true`; with a source it is off by default). Your snapshot marks the slots
+that never move, in an optional `static` array (one entry per instance, non-zero for static), and the rules above
+pick the ones that merge: a slot whose mesh no other slot of the snapshot uses, visible, contributing and invertible.
+
+{/* snippet: merged-source */}
+```ts
+// Your snapshot marks the slots that never move: snapshot().static[i] = 1 (the other arrays as before).
+const trees = await SceneTrees.create(device, { instanceSource: source, mergeStaticInstances: true });
+// The first update merges the static slots its snapshot holds (say the set changed, as for any new slot).
+trees.update(firstFrame, { instanceSetChanged: true });
+```
+
+- **Nothing is read back and nothing more is submitted.** The merge reads the snapshot the update takes anyway (one per
+  update, shared with the top-level shape build). The groups' records live in a small table the top level keeps beside
+  yours: each record of the top level names a slot of your table or of its own, and your WGSL is unchanged.
+- **A merged slot's record stays empty**: a bit per slot, which the gather checks before your
+  `bvhGatherSourceInstance` answer counts, so a merged instance is never traced twice, even when its mesh has a tree.
+  The slot stays in the top-level shape, so it can come back with no new shape.
+- **Source slots below 2^31**: the top level's records name your slots as `2 * slot` and its own as `2 * slot + 1`.
+- Mesh handles you choose (`addMesh(geometry, { handle })`) win over a group's entry in the top level's mesh table:
+  the group's entry moves to a free one, at the next update.
+- `instanceStatus(slot)` takes your slot.
 
 ## Without SceneTrees
 

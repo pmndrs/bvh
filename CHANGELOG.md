@@ -5,6 +5,21 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **Merged static instances through an instance source**: `SceneTrees` with an `instanceSource` merges static
+  instances when asked (`mergeStaticInstances: true`; it stays off by default with a source, and no longer throws).
+  The source's snapshot marks static slots in a new optional `static` array. The GPU top level keeps the merged
+  groups' records in a table of its own beside the source's (`GpuTopLevelOptions.mergedRecords`: records name
+  `2 * slot` for a source slot, `2 * slot + 1` for its own) and empties merged source slots' records through a bit per
+  slot (`GpuTopLevel.setSourceSlotMerged`), so a merged instance is never traced twice. No readback and no extra
+  submit: the merge reads the snapshot the update takes anyway, shared with the shape build. The gather of a top
+  level without `mergedRecords` is the same WGSL text as before. `GpuTopLevel.inShape(slot, table)` says whether the
+  shape rays use after the next update holds a record. `StaticMergeSource` gains `firstVertex` and `vertexCount`.
+- **A merged group's mesh-table entry gives way to a chosen handle**: `addMesh(geometry, { handle })` with a handle a
+  merged group's entry holds moves the entry to a free slot (at the next update) instead of refusing the handle.
+  Merged groups' meshes are no longer mesh handles (`groupStatus`, `mergedGroups` and events' `group` name them).
+- **A mesh with no instance at the first update keeps building** when that update merges: before, it was taken for
+  merged away (no tree, and `addInstance` on it threw).
+
 - **No node room for swaps that never come**: with `refine: false` a GPU tree is final, so the node buffer no longer
   grows by an extra eighth for tinybvh's swaps when GPU trees make it grow.
 - **`SceneTrees.topLevelCounters`**: the GPU top level's counters (shapes built, quality checks and rebuilds, last
