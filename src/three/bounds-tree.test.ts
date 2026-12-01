@@ -350,11 +350,12 @@ describe('BvhBoundsTree review fixes', () => {
             }
         }
         expect(passes).not.toHaveBeenCalled();
-        // Every hit (no firstHitOnly) still collects through the filter.
+        // Every hit (no firstHitOnly) is collected in the walk's leaf loop too (mesh-ray-walk.ts): the
+        // filter is only asked for a ray cast from inside another ray's acceptance test.
         let hits = 0;
         for (let r = 0; r < 20; r++) hits += tree.raycast(randomRay(random), DoubleSide).length;
         expect(hits).toBeGreaterThan(0);
-        expect(passes).toHaveBeenCalledTimes(hits);
+        expect(passes).not.toHaveBeenCalled();
     });
 
     it('is exported from /three as MeshBVH, so switching from three-mesh-bvh is an import change', async () => {

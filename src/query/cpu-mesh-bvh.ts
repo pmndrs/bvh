@@ -60,15 +60,19 @@
  * any of their trees can be queried here without a conversion.
  *
  * **One ray walk.** {@link CpuMeshBvh.raycast} and
- * {@link CpuMeshBvh.raycastFirst} run `createCpuTracer`, the step-for-step
- * port of the WGSL walk, with its watertight triangle test, over a top level
- * of one identity instance. Side culling is the walk's own (CPU only: the
- * WGSL walk has no side option, so a double-sided raycast is the GPU walk
- * exactly), and a closest hit needs no triangle filter. "Every hit" and
- * per-triangle acceptance go through the walk's triangle filter
- * (`filterEveryTriangle`), on a second tracer that only those raycasts use.
- * There is no second ray walk and no second triangle test: a ray against this
- * tree finds what the GPU walk finds.
+ * {@link CpuMeshBvh.raycastFirst} run the WGSL walk's CPU port
+ * (`createCpuTracer`), with its watertight triangle test, over a top level of
+ * one identity instance. They run it as `mesh-ray-walk.ts` writes it out for
+ * that case: the same operations in the same order on the same doubles, with
+ * nothing allocated per ray and no normal or material computed (a mesh hit
+ * has neither). `createCpuTracer` is the reference it is tested against bit
+ * for bit, and the walk used for a ray cast from inside another ray's
+ * `accept`. Side culling is the walk's own (CPU only: the WGSL walk has no
+ * side option, so a double-sided raycast is the GPU walk exactly). "Every
+ * hit" and per-triangle acceptance are decided in the leaf loop, where the
+ * reference asks its triangle filter (`filterEveryTriangle`). There is no
+ * second triangle test and no second tie rule: a ray against this tree finds
+ * what the GPU walk finds.
  *
  * **One box walk.** {@link CpuMeshBvh.traverse} is the generic walk the
  * shapecast and closest-point queries build on, with three-mesh-bvh's
@@ -149,6 +153,7 @@ import { BVH_FLOAT_MAX, refitOrderOf } from '../refit-cpu.ts';
 import { deserializeLayout, serializeLayout } from '../serialize.ts';
 import { indexedFromRecords, recordsFromIndexed } from '../indexed-leaves.ts';
 import { createTinyBvhBuilder, type TinyBvhBuilder } from '../tinybvh.ts';
+import { createMeshRayWalk, type MeshRayWalk } from './mesh-ray-walk.ts';
 import { createCpuTracer, CPU_TRACE_BACK_SIDE, CPU_TRACE_DOUBLE_SIDE, CPU_TRACE_FRONT_SIDE, type CpuTraceOptions, type CpuTracer } from '../trace/cpu-traversal.ts';
 import { buildMeshBvhWithTinyBvh } from '../trace/mesh-bvh-topology.ts';
 import { buildTopLevel, IDENTITY_TRANSFORM, type TopLevelBvh } from '../trace/top-level.ts';
@@ -537,6 +542,13 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
     private tracer: CpuTracer;
     /** The walk asking {@link passes} about every triangle: all-hit raycasts and ones with an acceptance test. */
     private filterTracer: CpuTracer;
+    /**
+     * The same walk with nothing allocated per ray (mesh-ray-walk.ts), which {@link intersectRay} uses; null when
+     * the top level isn't the plain one it expects. Busy while a ray is in it: an `accept` that casts again on this
+     * tree gets the tracers above for the inner ray.
+     */
+    private walk: MeshRayWalk | null;
+    private walkBusy = false;
     /** Deepest box (as {@link traverse} reports depth), found when the layout was checked. */
     private readonly treeDepth: number;
     /** Tree position of each original triangle, made on first use. */
@@ -587,6 +599,7 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
         this.topLevel = this.makeTopLevel();
         this.tracer = this.makeTracer(false);
         this.filterTracer = this.makeTracer(true);
+        this.walk = this.makeWalk();
     }
 
     /** Builds a tree with tinybvh (`createTinyBvhBuilder()`), on this thread. Keeps `input` as its source. */
@@ -714,8 +727,7 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
      * {@link BVH_BACK_SIDE} back faces only; default {@link BVH_DOUBLE_SIDE},
      * the WGSL walk's behaviour; CPU only). `accept` decides which of the rest
      * count (by original triangle and side), the others are passed through.
-     * All hits come in walk order, not sorted. A closest-hit query without
-     * `accept` runs the walk with no triangle filter at all.
+     * All hits come in walk order, not sorted.
      */
     intersectRay(
         origin: readonly [number, number, number],
@@ -726,6 +738,21 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
         accept: BvhTriangleAccept | null = null,
         side: number = BVH_DOUBLE_SIDE,
     ): BvhRayIntersection[] {
+        const walk = this.walk;
+        if (walk && !this.walkBusy) {
+            this.walkBusy = true;
+            try {
+                if (firstHitOnly) {
+                    const hit = walk.trace(origin[0], origin[1], origin[2], direction[0], direction[1], direction[2], tMin, tMax, side, accept, null);
+                    return hit ? [{ t: walk.hitT, triangle: walk.hitTriangle, u: walk.hitU, v: walk.hitV, frontFace: walk.hitFrontFace }] : [];
+                }
+                const hits: BvhRayIntersection[] = [];
+                walk.trace(origin[0], origin[1], origin[2], direction[0], direction[1], direction[2], tMin, tMax, side, accept, hits);
+                return hits;
+            } finally {
+                this.walkBusy = false;
+            }
+        }
         const traceOptions = SIDE_TRACE_OPTIONS[side] ?? { side };
         if (firstHitOnly && !accept) {
             const hit = this.tracer.closest({ origin, direction, tMin, tMax }, traceOptions);
@@ -1646,6 +1673,7 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
             this.topLevel = this.makeTopLevel();
             this.tracer = this.makeTracer(false);
             this.filterTracer = this.makeTracer(true);
+            this.walk = this.makeWalk();
             return;
         }
         // Validation only reads, so a refit that throws leaves the tree as it was. Two straight
@@ -1660,6 +1688,7 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
         this.topLevel = this.makeTopLevel();
         this.tracer = this.makeTracer(false);
         this.filterTracer = this.makeTracer(true);
+        this.walk = this.makeWalk();
     }
 
     /** The per-triangle check behind {@link refit}: throws for a triangle past the positions or a used vertex that isn't finite. */
@@ -1725,6 +1754,10 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
 
     private makeTopLevel(): TopLevelBvh {
         return buildTopLevel([{ instanceIndex: 0, nodeOffset: 0, triangleOffset: 0, meshBounds: this.layout.bounds, objectToWorld: IDENTITY_TRANSFORM }]);
+    }
+
+    private makeWalk(): MeshRayWalk | null {
+        return createMeshRayWalk({ nodes: this.layout.nodes, triangles: this.layout.triangles, indexed: this.positionCorners, cornerFloats: this.cornerFloats, topLevel: this.topLevel.buffer });
     }
 
     private makeTracer(filtered: boolean): CpuTracer {
