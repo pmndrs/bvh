@@ -118,6 +118,3 @@ export class HeldPool implements BvhWorkerPool {
         this.inner.dispose();
     }
 }
-
-/** Lets builds on the calling thread (later turns) answer. */
-export const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 30));
