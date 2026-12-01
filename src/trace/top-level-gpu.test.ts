@@ -589,4 +589,77 @@ describe('the GPU top level with an instance source and records of its own (merg
     });
 });
 
+describe('the GPU top level: when retired buffers are freed', () => {
+    // The contract (SceneTrees.update): the caller submits each update's encoder before the next update, which frees
+    // what that frame's commands read. A shape swapped in early (swapArrivedShape, at the start of SceneTrees' update)
+    // retires the buffer it outgrows there, so that update frees it, as a mesh table grown while SceneTrees places
+    // trees in its update always was. Nothing recorded after the swap reads it: the update records into the new one.
+    it('an early swap that grows the top level frees the old buffer at that update: the frame before ran on it, the update records only the new one', async () => {
+        const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhTopLevelGather: gatherStandIn } });
+        const top = new GpuTopLevel(gpu.device, { buildIn: 'main', qualityCheckIntervalMs: Infinity });
+        await top.prepare();
+        const update = () => {
+            const encoder = gpu.createEncoder();
+            top.update(encoder, { deepestMesh: 1 });
+            return encoder;
+        };
+        /** A host's trace reading the top level, as a frame's commands do (a copy, so the fake device checks the buffer). */
+        const hostFrame = () => {
+            const encoder = gpu.createEncoder();
+            encoder.copyBufferToBuffer(top.buffer, 0, scratch, 0, 16);
+            return encoder;
+        };
+        const scratch = gpu.device.createBuffer({ label: 'host scratch', size: 16, usage: 0 });
+        top.setMeshTree(0, { nodeOffset: 0, triangleOffset: 0, bounds: BOUNDS });
+        top.setInstance(0, { meshSlot: 0, instanceIndex: 0, objectToWorld: translation(0) });
+        gpu.submit(update());
+        await top.whenIdle();
+
+        // Frame N: the host's commands read the header-only buffer; it submits them before the next update.
+        const old = top.buffer as unknown as FakeBuffer;
+        const version = top.version;
+        gpu.submit(hostFrame());
+        // SceneTrees' update N+1 starts: the shape is swapped in early and needs a bigger buffer. The swap frees nothing.
+        expect(top.swapArrivedShape(1)).toBeNull();
+        expect(top.buffer).not.toBe(old);
+        expect(top.version).toBe(version + 1);
+        expect(old.destroyed).toBe(false);
+        // The update frees it, and what it records (the gather and refit) uses only the new buffer: its submit runs.
+        const encoder = update();
+        expect(old.destroyed).toBe(true);
+        expect(() => gpu.submit(encoder)).not.toThrow();
+        // A host that rebinds when the version changes traces on the new buffer.
+        expect(() => gpu.submit(hostFrame())).not.toThrow();
+        top.dispose();
+    });
+
+    it('a frame not submitted before the next update is outside the contract: the update frees what it reads, early swap or not', async () => {
+        for (const early of [true, false]) {
+            const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: { bvhTopLevelGather: gatherStandIn } });
+            const top = new GpuTopLevel(gpu.device, { buildIn: 'main', qualityCheckIntervalMs: Infinity });
+            await top.prepare();
+            const scratch = gpu.device.createBuffer({ label: 'host scratch', size: 16, usage: 0 });
+            top.setMeshTree(0, { nodeOffset: 0, triangleOffset: 0, bounds: BOUNDS });
+            top.setInstance(0, { meshSlot: 0, instanceIndex: 0, objectToWorld: translation(0) });
+            let encoder = gpu.createEncoder();
+            top.update(encoder, { deepestMesh: 1 });
+            gpu.submit(encoder);
+            await top.whenIdle();
+            // A host frame that reads the mesh table, held back past the next update.
+            const held = gpu.createEncoder();
+            const table = gpu.buffers.find((buffer) => buffer.label.includes('top level mesh table'))!;
+            held.copyBufferToBuffer(table as unknown as GPUBuffer, 0, scratch, 0, 16);
+            // The mesh table grows (a mesh slot past it, as SceneTrees places a new mesh's tree in its update).
+            top.setMeshTree(100, { nodeOffset: 0, triangleOffset: 0, bounds: BOUNDS });
+            if (early) expect(top.swapArrivedShape(1)).toBeNull();
+            encoder = gpu.createEncoder();
+            top.update(encoder, { deepestMesh: 1 });
+            gpu.submit(encoder);
+            expect(table.destroyed).toBe(true);
+            expect(() => gpu.submit(held)).toThrow(/destroyed/);
+            top.dispose();
+        }
+    });
+});
+
 const gathers = (encoder: { commands: { dispatch?: { entryPoint: string } }[] }) => encoder.commands.filter((command) => command.dispatch?.entryPoint === 'bvhTopLevelGather').length;

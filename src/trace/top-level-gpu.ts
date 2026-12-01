@@ -978,7 +978,10 @@ export class GpuTopLevel {
      * which then records the refit it needs (`SceneTrees` calls it at the start
      * of its update, so what it decides from {@link inShape} holds for the
      * update). Returns the failure, with the shape dropped and the old one in
-     * use, or null. `deepestMesh` as in `update`.
+     * use, or null. `deepestMesh` as in `update`. A buffer the shape outgrows
+     * is freed by the update that follows, as every retired buffer is: the
+     * frames that read it were submitted before it (the update contract), and
+     * that update records only into the new one.
      */
     swapArrivedShape(deepestMesh: number): unknown {
         this.checkLive();
