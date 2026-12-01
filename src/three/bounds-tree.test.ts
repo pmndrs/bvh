@@ -238,6 +238,92 @@ describe('BvhBoundsTree (geometry.boundsTree)', () => {
     });
 });
 
+describe('where a built tree keeps its corners', () => {
+    const trianglesBytes = (tree: BvhBoundsTree) => tree.layout.triangles.byteLength / tree.triangleCount;
+
+    it("keeps 32-byte nodes with nodeFormat: 'quantized', built here or in a worker, with the same hits before and after a refit", async () => {
+        const make = () => new TorusKnotGeometry(1, 0.3, 48, 8);
+        const geometries = [make(), make(), make()];
+        const exact = computeBoundsTree.call(geometries[0]);
+        const packed = computeBoundsTree.call(geometries[1], { nodeFormat: 'quantized' });
+        const worked = await new GenerateMeshBvhWorker().generate(geometries[2], { nodeFormat: 'quantized' });
+        for (const tree of [packed, worked]) {
+            expect(tree.layout.nodeFormat).toBe('quantized');
+            expect(tree.layout.nodes.byteLength).toBe((tree.nodeCount + 1) * 32);
+            expect(tree.layout.triangleLeaves).toBe('indexed');
+        }
+        expect(exact.layout.nodes.byteLength).toBe(exact.nodeCount * 64);
+        const same = () => {
+            const random = createRandom(8);
+            let hits = 0;
+            for (let r = 0; r < 200; r++) {
+                const ray = randomRay(random);
+                const want = exact.raycast(ray, DoubleSide).map((hit) => [hit.distance, hit.faceIndex]);
+                expect(packed.raycast(ray, DoubleSide).map((hit) => [hit.distance, hit.faceIndex])).toEqual(want);
+                expect(worked.raycast(ray, DoubleSide).map((hit) => [hit.distance, hit.faceIndex])).toEqual(want);
+                expect(packed.raycastFirst(ray, DoubleSide)?.distance).toBe(exact.raycastFirst(ray, DoubleSide)?.distance);
+                hits += want.length;
+            }
+            expect(hits).toBeGreaterThan(0);
+        };
+        same();
+        for (const geometry of geometries) {
+            const positions = geometry.attributes.position.array as Float32Array;
+            for (let i = 0; i < positions.length; i++) positions[i] = positions[i] * 1.7 + Math.sin(i) * 0.05;
+        }
+        for (const tree of [exact, packed, worked]) tree.refit();
+        expect(packed.layout.nodeFormat).toBe('quantized');
+        same();
+    });
+
+    it("reads the geometry's positions by default (16 bytes per triangle), and copies them with corners: 'records' (48)", async () => {
+        for (const make of [() => new TorusKnotGeometry(1, 0.3, 48, 8), () => new TorusKnotGeometry(1, 0.3, 48, 8).toNonIndexed()]) {
+            const geometry = make();
+            const shared = computeBoundsTree.call(geometry);
+            const copied = new BvhBoundsTree(make(), { corners: 'records' });
+            expect(shared.layout.triangleLeaves).toBe('indexed');
+            expect(trianglesBytes(shared)).toBe(16);
+            expect(trianglesBytes(copied)).toBe(48);
+            expect(shared.estimateMemoryInBytes()).toBeLessThan(copied.estimateMemoryInBytes() * 0.7);
+            // The same tree and the same answers, bit for bit.
+            const random = createRandom(5);
+            let hits = 0;
+            for (let r = 0; r < 200; r++) {
+                const ray = randomRay(random);
+                const a = shared.raycast(ray, DoubleSide);
+                const b = copied.raycast(ray, DoubleSide);
+                expect(a.map((hit) => [hit.distance, hit.faceIndex])).toEqual(b.map((hit) => [hit.distance, hit.faceIndex]));
+                hits += a.length;
+            }
+            expect(hits).toBeGreaterThan(0);
+            // A worker's tree, and one read from three-mesh-bvh's format, keep them the same way.
+            const generator = new GenerateMeshBvhWorker();
+            expect(trianglesBytes(await generator.generate(geometry))).toBe(16);
+            expect(trianglesBytes(await generator.generate(geometry, { corners: 'records' }))).toBe(48);
+            generator.dispose();
+            expect(trianglesBytes(BvhBoundsTree.deserialize(BvhBoundsTree.serialize(shared), make()))).toBe(16);
+            // Our bytes keep the format they were written in.
+            expect(trianglesBytes(deserializeBoundsTree(copied.serialize(), make()))).toBe(48);
+            expect(trianglesBytes(deserializeBoundsTree(shared.serialize(), make()))).toBe(16);
+            expect(trianglesBytes(deserializeBoundsTree(shared.serialize(), make(), { corners: 'records' }))).toBe(48);
+        }
+    });
+
+    it('sees edited positions after refit, with either choice', () => {
+        for (const corners of ['positions', 'records'] as const) {
+            const geometry = new BoxGeometry(1, 1, 1);
+            const tree = new BvhBoundsTree(geometry, { corners });
+            const ray = { origin: [0.1, 0.2, 5], direction: [0, 0, -1] } as const;
+            expect(tree.raycastFirst(ray, DoubleSide)!.distance).toBeCloseTo(4.5, 6);
+            const position = geometry.attributes.position;
+            for (let i = 0; i < position.count; i++) position.setZ(i, position.getZ(i) * 2);
+            position.needsUpdate = true;
+            tree.refit();
+            expect(tree.raycastFirst(ray, DoubleSide)!.distance).toBeCloseTo(4, 6);
+        }
+    });
+});
+
 describe('GenerateMeshBvhWorker', () => {
     it('generates the same tree as computeBoundsTree in Node (inline), with progress, and several at once', async () => {
         const generator = new GenerateMeshBvhWorker();
@@ -350,11 +436,12 @@ describe('BvhBoundsTree review fixes', () => {
             }
         }
         expect(passes).not.toHaveBeenCalled();
-        // Every hit (no firstHitOnly) still collects through the filter.
+        // Every hit (no firstHitOnly) is collected in the walk's leaf loop too (mesh-ray-walk.ts): the
+        // filter is only asked for a ray cast from inside another ray's acceptance test.
         let hits = 0;
         for (let r = 0; r < 20; r++) hits += tree.raycast(randomRay(random), DoubleSide).length;
         expect(hits).toBeGreaterThan(0);
-        expect(passes).toHaveBeenCalledTimes(hits);
+        expect(passes).not.toHaveBeenCalled();
     });
 
     it('is exported from /three as MeshBVH, so switching from three-mesh-bvh is an import change', async () => {

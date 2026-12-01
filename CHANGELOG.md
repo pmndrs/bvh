@@ -5,6 +5,30 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **`CpuSceneBvh.refitInstances(instances)`**: for instances that only moved, the top level keeps its shape and its
+  records and boxes are rewritten in place (three-mesh-bvh's `ObjectBVH.refit`). Apple M5: 3.2 ms against 19.8 ms for
+  `setInstances` at 10,000 objects, 70 ms against 269 ms at 100,000. It rebuilds and returns `false` when the set of
+  instances that can be hit changed. `refitTopLevel` is the function under it.
+- **`CpuMeshBvh.intersectsSphere` walks the tree directly** in place of a shapecast with callbacks: 2.8-4.0x the rate
+  on an Apple M5, the same answers.
+- **`CpuMeshBvh.raycastFirst` builds its one hit directly**, without a hit list: 1.04-1.25x the rate on an Apple M5.
+- **`nodeFormat: 'quantized'` on CPU trees** (`CpuMeshBvh` and `/three`'s `computeBoundsTree`, `MeshBVH` and worker;
+  off by default): 32-byte nodes instead of 64. With `corners: 'positions'` Sponza's tree is 191.8 MiB instead of
+  284.4 (3.8x three-mesh-bvh's instead of 5.6x). Every query gives the 64-byte tree's answer; on an Apple M5 raycasts
+  and box queries are level, closest point 0.91-1.03x, sphere queries 0.87-0.93x, and a refit takes 1.4-1.6x the time.
+  `traverse` and `shapecast` callbacks see boxes rounded outward onto the mesh's grid.
+- **`/three` trees read the geometry's positions**: `computeBoundsTree`, `new BvhBoundsTree` / `MeshBVH`,
+  `GenerateMeshBvhWorker.generate` and `MeshBVH.deserialize` of three-mesh-bvh's data now build trees with
+  `corners: 'positions'`: 16 bytes per triangle instead of a 48-byte copy of its corners (Sponza 284.4 MiB instead of
+  459.7), refits 0.7-0.95x the time, the same answers bit for bit. **Behaviour change:** like three-mesh-bvh, the tree
+  reads corners live, so after editing positions call `refit()` before querying the tree directly
+  (`acceleratedRaycast` already falls back to three's raycast until then); and `boundsTree.serialize()` writes an
+  indexed file, which loads with the same geometry. Pass `corners: 'records'` for the old tree. A `layout` or one of
+  our files keeps the format it is in. The core `CpuMeshBvh` default is unchanged.
+- **CPU raycasts on a mesh tree allocate nothing per ray**: `CpuMeshBvh.raycast`, `raycastFirst`, `intersectRay` and
+  everything on them (`/three`'s `acceleratedRaycast`, `rayCrossings`, `isPointInside`) run the same walk written out
+  for one mesh (`src/query/mesh-ray-walk.ts`). The same hits bit for bit; closest hits 2.2-2.6x the old rate on a 100k
+  knot (Apple M5, one process). `createCpuTracer` and `CpuSceneBvh` are unchanged.
 - **Merging after the first update, for scenes that stream in.** **Behaviour change:** a static instance added with
   (or before) a mesh whose builds start in a later update now merges, into a new group of its own (one per mask per
   update); before, only the first update merged and later statics stayed instances. A group that is built is never

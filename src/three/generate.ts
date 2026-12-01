@@ -55,7 +55,8 @@ export class GenerateMeshBvhWorker {
         this.pending++;
         try {
             const layout = await generateMeshBvhLayout(this.pool, snapshot.input, buildOptions, { transferInput: false, signal: this.controller.signal });
-            return new BvhBoundsTree(geometry, { ...options, onProgress: undefined, layout, snapshot });
+            // The worker hands back records; the tree keeps what computeBoundsTree would (shared positions unless asked).
+            return new BvhBoundsTree(geometry, { ...options, corners: options.corners ?? 'positions', onProgress: undefined, layout, snapshot });
         } finally {
             this.pending--;
         }

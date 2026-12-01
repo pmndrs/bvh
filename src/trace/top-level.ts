@@ -15,6 +15,9 @@
 
 import {
     BVH_NODE_BYTES,
+    BVH_NODE_WORDS,
+    EMPTY_CHILD_INDEX,
+    NODE_WORD,
     INSTANCE_FLAG,
     INSTANCE_MASK_SHIFT,
     MATERIAL_SHIFT,
@@ -294,4 +297,106 @@ export function buildTopLevel(instances: readonly TraceInstance[], options: Part
         skippedSingular,
         recordOrder,
     };
+}
+
+/**
+ * Refits a top level in place to `instances` (the array it was built from,
+ * with new transforms, masks or materials): every record is written again and
+ * every box recomputed bottom up, and the tree keeps its shape. Possible only
+ * while the same instances can be hit (the visible ones with an invertible
+ * transform); returns false, having written nothing, when that set changed,
+ * and the caller builds again. Throws as {@link buildTopLevel} does, also
+ * before writing.
+ *
+ * A refitted tree answers exactly as a rebuilt one. After large moves its
+ * boxes overlap more and walks slow down: rebuild then.
+ */
+export function refitTopLevel(topLevel: TopLevelBvh, instances: readonly TraceInstance[]): boolean {
+    const { recordOrder, instanceCount, nodeCount } = topLevel;
+    if (instanceCount === 0 || nodeCount === 0) return false;
+    // Everything that can refuse or throw, before the first write.
+    const inverses = new Float64Array(instanceCount * 12);
+    const inverse = new Float64Array(12);
+    const flags = new Uint32Array(instanceCount);
+    const boxes = new Float32Array(instanceCount * 6);
+    for (let record = 0; record < instanceCount; record++) {
+        const instance = instances[recordOrder[record]];
+        if (!instance || instance.visible === false || instance.contributesToGi === false) return false;
+        const mask = checkInstanceMask(instance.mask, instance.instanceIndex);
+        const material = materialCode(instance.material, instance.instanceIndex);
+        if (instance.merged === true && material !== 0) throw new RangeError(`instance ${instance.instanceIndex}: a merged record has no material of its own (its triangles carry their sources')`);
+        if (instance.merged === true && !isIdentityTransform(instance.objectToWorld)) throwMergedTransformChange(instance.instanceIndex, 'refitTopLevel');
+        const determinant = invertAffineInto(instance.objectToWorld, inverse);
+        if (determinant === 0) return false;
+        inverses.set(inverse, record * 12);
+        flags[record] =
+            (INSTANCE_FLAG.contributesToGi | INSTANCE_FLAG.visible | (determinant < 0 ? INSTANCE_FLAG.mirrored : 0) | (instance.merged === true ? INSTANCE_FLAG.merged : 0) | (mask << INSTANCE_MASK_SHIFT) | (material << MATERIAL_SHIFT)) >>> 0;
+        transformBounds(instance.meshBounds, instance.objectToWorld, boxes, record * 6);
+    }
+    // No instance outside the records may have become hittable (the ones left out were hidden or not invertible).
+    if (instances.length !== instanceCount) {
+        const recorded = new Uint8Array(instances.length);
+        for (let record = 0; record < instanceCount; record++) recorded[recordOrder[record]] = 1;
+        for (let input = 0; input < instances.length; input++) {
+            const instance = instances[input];
+            if (recorded[input] || instance.visible === false || instance.contributesToGi === false) continue;
+            if (invertAffineInto(instance.objectToWorld, inverse) !== 0) return false;
+        }
+    }
+    const words = new Uint32Array(topLevel.buffer);
+    const floats = new Float32Array(topLevel.buffer);
+    for (let record = 0; record < instanceCount; record++) {
+        const instance = instances[recordOrder[record]];
+        const base = TOP_LEVEL_HEADER_BYTES / 4 + record * INSTANCE_RECORD_WORDS;
+        for (let i = 0; i < 12; i++) floats[base + i] = inverses[record * 12 + i];
+        words[base + INSTANCE_WORD.rootNodeOffset] = instance.nodeOffset;
+        words[base + INSTANCE_WORD.triangleOffset] = instance.triangleOffset;
+        words[base + INSTANCE_WORD.instanceIndex] = instance.instanceIndex;
+        words[base + INSTANCE_WORD.flags] = flags[record];
+    }
+    // Nodes parents first (from the root down), then boxes in the reverse of that order: children before parents.
+    const firstNode = TOP_LEVEL_HEADER_BYTES / 4 + instanceCount * INSTANCE_RECORD_WORDS;
+    const order = new Uint32Array(nodeCount);
+    let found = 1;
+    for (let at = 0; at < found; at++) {
+        const base = firstNode + order[at] * BVH_NODE_WORDS;
+        for (let side = 0; side < 2; side++) {
+            const index = words[base + (side === 0 ? NODE_WORD.leftIndex : NODE_WORD.rightIndex)];
+            const count = words[base + (side === 0 ? NODE_WORD.leftCount : NODE_WORD.rightCount)];
+            if (index === EMPTY_CHILD_INDEX || count > 0) continue;
+            if (found >= nodeCount) throw new RangeError('refitTopLevel: the top level is not a tree');
+            order[found++] = index;
+        }
+    }
+    for (let at = found - 1; at >= 0; at--) {
+        const base = firstNode + order[at] * BVH_NODE_WORDS;
+        for (let side = 0; side < 2; side++) {
+            const index = words[base + (side === 0 ? NODE_WORD.leftIndex : NODE_WORD.rightIndex)];
+            if (index === EMPTY_CHILD_INDEX) continue;
+            const count = words[base + (side === 0 ? NODE_WORD.leftCount : NODE_WORD.rightCount)];
+            const minWord = base + (side === 0 ? NODE_WORD.leftMin : NODE_WORD.rightMin);
+            const maxWord = base + (side === 0 ? NODE_WORD.leftMax : NODE_WORD.rightMax);
+            for (let axis = 0; axis < 3; axis++) {
+                let low = Infinity;
+                let high = -Infinity;
+                if (count > 0) {
+                    for (let record = index; record < index + count; record++) {
+                        low = Math.min(low, boxes[record * 6 + axis]);
+                        high = Math.max(high, boxes[record * 6 + 3 + axis]);
+                    }
+                } else {
+                    const child = firstNode + index * BVH_NODE_WORDS;
+                    low = floats[child + NODE_WORD.leftMin + axis];
+                    high = floats[child + NODE_WORD.leftMax + axis];
+                    if (words[child + NODE_WORD.rightIndex] !== EMPTY_CHILD_INDEX) {
+                        low = Math.min(low, floats[child + NODE_WORD.rightMin + axis]);
+                        high = Math.max(high, floats[child + NODE_WORD.rightMax + axis]);
+                    }
+                }
+                floats[minWord + axis] = low;
+                floats[maxWord + axis] = high;
+            }
+        }
+    }
+    return true;
 }

@@ -172,8 +172,8 @@ with quantized nodes.
 
 Memory, Sponza, what the GPU walk reads: 355.5 MiB in the default layout (quantized nodes, triangle records that carry
 their corners) against 214.3 MiB for three-mesh-bvh/webgpu, 1.7x; 225.5 MiB with indexed leaves (off by default: they
-cost 5-17% of the closest-hit rate). A CPU tree (`CpuMeshBvh`) is larger: 459.7 MiB against three-mesh-bvh's 50.6, or
-284.4 sharing the app's positions. The GPU build's peak is capped at about the scene plus 256 MiB (613 MiB on Sponza,
+cost 5-17% of the closest-hit rate). A CPU tree is larger: 284.4 MiB against three-mesh-bvh's 50.6 reading the
+app's positions (`/three`'s default), 459.7 with its own copy of the corners (`CpuMeshBvh`'s default). The GPU build's peak is capped at about the scene plus 256 MiB (613 MiB on Sponza,
 Apple M5, indicative).
 
 How each number was measured, and the rest: [Builds and tracing](https://pmndrs.github.io/bvh/performance/builds-and-tracing)

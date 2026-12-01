@@ -129,8 +129,9 @@ run over the whole scene in world space rather than over one mesh. `ClusteredBVH
 ## When to stay with three-mesh-bvh
 
 - You need WebGL2 GPU traversal, or GLSL.
-- Memory matters more than ray speed. Our GPU scenes use about 7 times three-mesh-bvh's bytes beyond the geometry on
-  Sponza (356 MiB against 51 MiB with defaults on both sides; 6.5 times on Bistro exterior). Indexed leaves, off by
-  default, bring Sponza to 226 MiB. Our CPU trees (`computeBoundsTree`) keep 64-byte nodes: 8-9 times. See
-  [Memory](/performance/memory).
+- Memory matters more than ray speed. On Sponza, what our GPU walk reads is 1.7 times what three-mesh-bvh/webgpu's
+  reads (356 MiB against 214), or level with indexed leaves (226 MiB, off by default: they cost closest-hit speed). A
+  CPU tree (`computeBoundsTree`) is 5.6 times theirs (284 MiB against 51): it keeps about two triangles per leaf where
+  theirs keeps seven, and its own triangle list instead of reordering your index. See
+  [Memory](/performance/memory) for what each part buys.
 - You rely on years of other people's use: this package is new.

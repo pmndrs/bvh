@@ -56,23 +56,34 @@ export const oursSceneAdapter: SceneAdapter = {
     },
 };
 
+/** Ours again, updated with `refitInstances` (the top level keeps its shape, as `ObjectBVH.refit` does) in place of the rebuild. */
+export const oursRefitSceneAdapter: SceneAdapter = {
+    ...oursSceneAdapter,
+    id: 'ours-refit',
+    name: '@pmndrs/bvh (CpuSceneBvh, refitInstances)',
+    features: { ...oursSceneAdapter.features, update: { status: 'yes', note: 'CPU: refitInstances rewrites the records and boxes in place, keeping the shape' } },
+    build(scene) {
+        return buildOursScene(scene, true);
+    },
+};
+
 let tinyBvhNow: Awaited<ReturnType<typeof oursTinyBvh>> | null = null;
 
-function buildOursScene(scene: CompareScene): BuiltScene {
+function buildOursScene(scene: CompareScene, refit = false): BuiltScene {
     const tinyBvh = tinyBvhNow;
     if (!tinyBvh) throw new Error('oursSceneAdapter.prepare() first');
     const tree = buildMeshBvhWithTinyBvh({ positions: scene.mesh.positions, indices: scene.mesh.indices }, tinyBvh);
     const instances = (): TraceSceneInstance[] => scene.objects.map((object) => ({ meshIndex: 0, instanceIndex: object.id, objectToWorld: object.matrix }));
     const bvh = new CpuSceneBvh([tree], instances());
     return {
-        updateKind: 'rebuild',
+        updateKind: refit ? 'refit' : 'rebuild',
         intersectsFrustum: (planes) => bvh.intersectsFrustum(planes),
         intersectsBox: (box) => bvh.intersectsBox(box),
         raycastFirst(ray) {
             const [hit] = bvh.raycast({ origin: ray.origin, direction: ray.direction, tMin: 0, tMax: Infinity }, { firstHitOnly: true });
             return hit ? { object: hit.instance, triangle: hit.triangle, t: hit.t } : null;
         },
-        update: () => bvh.setInstances(instances()),
+        update: () => (refit ? void bvh.refitInstances(instances()) : bvh.setInstances(instances())),
         memory() {
             const s = bvh.scene;
             return { bytes: s.topLevel.buffer.byteLength + s.nodes.byteLength + s.triangles.byteLength, method: 'byteLength of the top level (instance records and nodes) and the mesh tree (nodes and triangle records)' };
@@ -238,4 +249,4 @@ export const tmbvhSceneAdapter: SceneAdapter = {
     },
 };
 
-export const SCENE_ADAPTERS: readonly SceneAdapter[] = [oursSceneAdapter, bvhJsSceneAdapter, tmbvhSceneAdapter];
+export const SCENE_ADAPTERS: readonly SceneAdapter[] = [oursSceneAdapter, oursRefitSceneAdapter, bvhJsSceneAdapter, tmbvhSceneAdapter];
