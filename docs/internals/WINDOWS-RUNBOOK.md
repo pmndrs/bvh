@@ -410,7 +410,7 @@ and the same three `compare-gpu` runs on `main` for the before column, two runs 
 
 ## 16. The CPU ray walk and `/three`'s shared positions. Apple M5, 2026-12-01; the i9 and Chrome still to run
 
-On `main` (CPU only, no walk change on the GPU, so nothing here gates anything). `CpuMeshBvh`'s raycasts run `src/query/mesh-ray-walk.ts`, and `/three` builds `corners: 'positions'` by default (`compare/RESULTS.md`, "CPU ray walk and the three default").
+On branch `cpu-ray-walk` until its pull request merges (CPU only, no walk change on the GPU, so nothing here gates anything). `CpuMeshBvh`'s raycasts run `src/query/mesh-ray-walk.ts`, and `/three` builds `corners: 'positions'` by default (`compare/RESULTS.md`, "CPU ray walk and the three default").
 
 The i9 rows this should move: three-mesh-bvh SAH at 1.14-1.47x our CPU ray rate on the knot and the room and Rapier at 1.10-1.25x (section "The Windows laptop re-run" of RESULTS), and Chrome's 60-69% of SAH on the knot (2026-11-18). To measure, with nothing else running:
 ```
