@@ -145,6 +145,14 @@ trees.update(frame, { instanceSetChanged: true, instancesChanged: true, staticCh
   the group's entry moves to a free one, at the next update.
 - `instanceStatus(slot)` takes your slot.
 
+Counted through an instance source (`scene-trees-merged-counts`, manual: `SceneTrees` with gi's options, every slot
+static, against the same scene unmerged; steps of the walk's loop per ray, counts not times; RTX 3060 Laptop,
+2026-12-01): Sponza surface rays, closest hit 118.3 to 85.7 steps (instances entered 9.77 to 1.00), any hit 22.8 to
+29.9; air rays 38.5 to 34.4 (closest), 17.6 to 19.7 (any). Bistro interior surface rays 119.2 to 96.3 (closest), 42.6
+to 43.7 (any). Hit or miss never differed; the closest hit was the same triangle on 99.98-100% of rays (the rest a
+triangle at the same `t`). The merged slots keep their empty records in the shape: 133 records for Sponza's 132 slots
+and one group.
+
 ## Without SceneTrees
 
 `buildTraceScene(meshes, instances, { build })` builds and assembles in one call, merging the instances marked
