@@ -40,7 +40,7 @@ interface Twins {
 function twins(make: () => BufferGeometry): Twins {
     const recordsGeometry = make();
     const indexedGeometry = make();
-    const records = computeBoundsTree.call(recordsGeometry);
+    const records = computeBoundsTree.call(recordsGeometry, { corners: 'records' });
     const layout = indexedFromRecords(deserializeLayout(records.serialize()), meshInputFromGeometry(indexedGeometry));
     expansions.mockClear();
     const indexed = new BvhBoundsTree(indexedGeometry, { layout });

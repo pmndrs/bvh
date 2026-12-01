@@ -99,6 +99,7 @@ import {
     type BvhTriangleAccept,
     type BvhVec3Like,
     type CpuMeshBvhBuildOptions,
+    type CpuMeshBvhCorners,
     type CpuMeshBvhOptions,
 } from '../query/cpu-mesh-bvh.ts';
 import type { BvhMatrix4Like } from '../query/shapes.ts';
@@ -172,7 +173,7 @@ export interface BvhBoundsTreeOptions {
     readonly setBoundingBox?: boolean;
     /**
      * Accepted and ignored. The tree never reorders the geometry's index (its
-     * triangle records are copies carrying their original index), which is
+     * triangles are its own, each carrying its original index), which is
      * what three-mesh-bvh's `indirect: true` does. `resolveTriangleIndex` maps a tree position.
      */
     readonly indirect?: boolean;
@@ -191,6 +192,16 @@ export interface BvhBoundsTreeOptions {
     readonly type?: BvhBoundsTreeType<unknown>;
     /** Not supported: the tree holds every triangle, and raycasts follow the draw range instead. Throws when set. */
     readonly range?: unknown;
+    /**
+     * Where the tree's queries read triangle corners (`CpuMeshBvh`'s option):
+     * `'positions'` keeps 16 bytes per triangle and reads corners from the
+     * geometry's position array, live, as three-mesh-bvh does; `'records'`
+     * keeps a 48-byte copy per triangle, so the tree goes on answering for the
+     * positions it was built or last refitted from. The answers are the same
+     * bit for bit. Default `'positions'` for a tree built here, and for a
+     * given `layout` the format it is in.
+     */
+    readonly corners?: CpuMeshBvhCorners;
     /**
      * A tree already built for this geometry, in our layout (from `generate`,
      * a worker pool or `deserializeLayout`): the build is skipped. It must
@@ -492,19 +503,21 @@ export class BvhBoundsTree extends CpuMeshBvh<BvhBoundsTreeHit> {
         const input = snapshot.input;
         const triangleCount = input.indices ? input.indices.length / 3 : input.positions.length / 9;
         let layout = options.layout;
+        // A tree built here reads its corners from the geometry's positions (16 bytes per triangle, CpuMeshBvh
+        // `corners: 'positions'`), as three-mesh-bvh does; `corners: 'records'` asks for the 48-byte copies. A
+        // layout or file keeps the format it is in unless `corners` says otherwise. Shifted trees follow the tree.
+        let corners = options.corners;
         if (layout) {
             if (layout.triangleCount !== triangleCount) throw new RangeError(`@pmndrs/bvh/three: the tree has ${layout.triangleCount} triangles, the geometry ${triangleCount}`);
+            corners ??= layout.triangleLeaves === 'indexed' ? 'positions' : 'records';
         } else {
             const builder = options.builder ?? sharedBuilder;
             if (!builder) throw new Error('@pmndrs/bvh/three: call `await prepareBoundsTrees()` once before computeBoundsTree (it loads tinybvh)');
-            layout = CpuMeshBvh.buildLayout(input, builder, buildOptions);
+            corners ??= 'positions';
+            layout = CpuMeshBvh.buildLayout(input, builder, { ...buildOptions, corners });
         }
-        // An indexed tree (a layout or bytes in that format) stays indexed: 16 bytes per triangle, corners read
-        // through its vertex indices from the geometry's positions (CpuMeshBvh `corners: 'positions'`), no
-        // records expansion. Its shifted trees are built the same way. A records tree stays records.
-        const corners = layout.triangleLeaves === 'indexed' ? 'positions' : 'records';
         super(layout, { source: input, corners });
-        this.buildOptions = corners === 'positions' ? { ...buildOptions, corners } : buildOptions;
+        this.buildOptions = { ...buildOptions, corners };
         this.builder = options.builder ?? null;
         this.geometry = geometry;
         this.position = snapshot.position;
@@ -603,7 +616,8 @@ export class BvhBoundsTree extends CpuMeshBvh<BvhBoundsTreeHit> {
         }
         const snapshot = snapshotGeometry(geometry);
         const layout = meshBvhFromThreeMeshBvh(data, snapshot.input);
-        return new BvhBoundsTree(geometry, { ...rest, layout, snapshot });
+        // three-mesh-bvh's data holds no corners: the tree reads the geometry's, as one built here does.
+        return new BvhBoundsTree(geometry, { corners: 'positions', ...rest, layout, snapshot });
     }
 
     /**
