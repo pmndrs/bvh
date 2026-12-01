@@ -16,6 +16,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFakeGpu, type FakeBuffer, type FakeGpu } from '../../tests/support/fake-gpu.ts';
 import { HeldPool } from '../../tests/support/held-pool.ts';
+import { tracedOnce } from '../../tests/support/record-check.ts';
 import { HOST_INSTANCE_SOURCE_STAND_IN, HostInstanceTable } from '../../tests/support/host-instance-table.ts';
 import { SCENE_KERNELS } from '../../tests/support/scene-stand-ins.ts';
 import { gatherMergedRecordsStandIn } from '../../tests/support/top-level-gather.ts';
@@ -128,6 +129,8 @@ async function disagreements(scene: SceneTrees, instances: ReadonlyMap<number, G
         if (!same && !tie) problems.push(`ray ${index}: ${key(x)} vs ${key(y)}`);
         if (a.any(ray) !== b.any(ray)) problems.push(`ray ${index}: any differs`);
     });
+    // And from the records: every visible one traced exactly once (rays can't see a double at the same place).
+    problems.push(...tracedOnce(scene, [...instances.values()].filter((instance) => instance.visible !== false).map((instance) => instance.instanceIndex)));
     return problems;
 }
 

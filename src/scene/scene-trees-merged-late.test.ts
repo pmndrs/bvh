@@ -15,6 +15,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFakeGpu, type FakeBuffer, type FakeGpu } from '../../tests/support/fake-gpu.ts';
 import { HeldPool } from '../../tests/support/held-pool.ts';
+import { tracedOnce } from '../../tests/support/record-check.ts';
 import { HOST_INSTANCE_SOURCE_STAND_IN, HostInstanceTable } from '../../tests/support/host-instance-table.ts';
 import { SCENE_KERNELS } from '../../tests/support/scene-stand-ins.ts';
 import { gatherMergedRecordsStandIn, gatherStandIn } from '../../tests/support/top-level-gather.ts';
@@ -82,6 +83,8 @@ async function disagreements(scene: SceneTrees, placed: readonly Placed[]): Prom
         if (!same && !tie) problems.push(`ray ${index}: ${key(x)} vs ${key(y)}`);
         if (a.any(ray) !== b.any(ray)) problems.push(`ray ${index}: any differs`);
     });
+    // And from the records: every one traced exactly once (rays can't see a double at the same place).
+    problems.push(...tracedOnce(scene, placed.map((instance) => instance.instanceIndex)));
     return problems;
 }
 
@@ -218,6 +221,37 @@ describe('merging after the first update', () => {
         for (let round = 0; round < 10; round++) frame();
         expect(settled).not.toHaveBeenCalled();
         expect(membersOf).not.toHaveBeenCalled();
+        scene.dispose();
+    });
+
+    it('two masks: groups combine only with groups of their own mask', async () => {
+        const { scene, frame } = await ownScene();
+        const live: Placed[] = [];
+        // Eight late statics of one size, alternating two masks, one per update: two tiers' worth, four of each mask.
+        for (const [index, instance] of STREAMED.slice(0, 8).entries()) {
+            scene.addInstance({ mesh: scene.addMesh(instance.geometry), objectToWorld: instance.objectToWorld, instanceIndex: instance.instanceIndex, mask: index % 2 === 0 ? 0x0f : 0xf0, static: true });
+            expect(() => frame()).not.toThrow();
+            await scene.whenBuilt();
+            expect(() => frame()).not.toThrow();
+            live.push(instance);
+        }
+        for (let round = 0; round < 3; round++) {
+            expect(() => frame()).not.toThrow();
+            await scene.whenBuilt();
+            expect(() => frame()).not.toThrow();
+        }
+        expect(scene.counts).toMatchObject({ groupsCombined: 2, mergedGroups: 2 });
+        // Rays of each mask see exactly that mask's four.
+        for (const mask of [0x0f, 0xf0]) {
+            const seen = new Set<number>();
+            const tracer = createCpuTracer(readScene(scene));
+            for (const ray of RAYS) {
+                const hit = tracer.closest(ray, { mask });
+                if (hit) seen.add(hit.instanceIndex);
+            }
+            expect([...seen].every((instanceIndex) => (instanceIndex - 200) % 2 === (mask === 0x0f ? 0 : 1))).toBe(true);
+        }
+        expect(await disagreements(scene, live)).toEqual([]);
         scene.dispose();
     });
 

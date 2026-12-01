@@ -10,6 +10,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { createFakeGpu, type FakeBinding, type FakeBuffer } from '../../tests/support/fake-gpu.ts';
+import { mergedIdentityIndexedStandIn, mergedIdentityStandIn } from '../../tests/support/scene-stand-ins.ts';
 import { FakeHploc } from '../../tests/support/fake-hploc.ts';
 import { TOP_HEADER_WORD } from '../gpu-layout.ts';
 import { quantizeNodeWords } from '../quantized-nodes.ts';
@@ -78,7 +79,8 @@ type Variant = { name: string; triangleLeaves: 'records' | 'indexed'; nodeFormat
 const build = (variant: Pick<Variant, 'triangleLeaves'>) => (geometry: MeshGeometry) => buildMeshBvhWithTinyBvh(geometry, tinyBvh, { triangleLeaves: variant.triangleLeaves, maxLeafPrimitives: 4 });
 
 async function setUp(variant: Variant, options: Partial<SceneTreesOptions> = {}) {
-    const gpu = createFakeGpu({}, { kernels: { bvhqQuantize: quantizeStandIn } });
+    // The merged-identity passes too: a group rebuilt after a leave is a GPU tree (the file's trees are placed as they are).
+    const gpu = createFakeGpu({}, { kernels: { bvhMergedIdentity: mergedIdentityStandIn, bvhMergedIdentityIndexed: mergedIdentityIndexedStandIn, bvhqQuantize: quantizeStandIn } });
     const hploc = new FakeHploc(gpu.device);
     const builds: SceneBuildEvent[] = [];
     const warnings: string[] = [];
@@ -91,7 +93,8 @@ async function setUp(variant: Variant, options: Partial<SceneTreesOptions> = {})
         ...options,
         onBuild: (event) => builds.push(event),
         warn: (message) => warnings.push(message),
-        firstTreeBuilder: new GpuFirstTrees(gpu.device, { hploc }),
+        // The scene's triangle format: a group rebuilt after a leave is built on the GPU.
+        firstTreeBuilder: new GpuFirstTrees(gpu.device, { hploc, triangleLeaves: variant.triangleLeaves }),
     });
     const frame = () => {
         const encoder = gpu.createEncoder();
@@ -156,11 +159,22 @@ describe('SceneTrees with a movable scene file (placeMovableScene)', () => {
             expect(builds).toEqual([]);
             // A merged instance that moves leaves its group (before 2026-12, a throw): rays see it where it merged, in the
             // file's group tree, until the update that places the group's tree without it.
-            scene.setTransform(placed.instances[0], moved[3].objectToWorld);
+            // Somewhere nothing else is (a place another instance holds would tie its triangles with them).
+            const away = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 9, 9, 9, 1];
+            scene.setTransform(placed.instances[0], away);
             expect(scene.instanceStatus(placed.instances[0])).toEqual({ mergedInto: 0, leaving: 'changed' });
             frame();
             expect(scene.groupStatus(0).builtBy).toBe('app');
             expectSameHits(scene, freshScene);
+            // The switch: the update after whenBuilt places the group's own tree without it (the file had only the old one),
+            // and the instance is traced on its own, where it moved.
+            await scene.whenBuilt();
+            frame();
+            expect(scene.instanceStatus(placed.instances[0])).toEqual({ mergedInto: null, leaving: null });
+            expect(scene.groupStatus(0)).toMatchObject({ builtBy: 'gpu', sourceInstances: [1, 2] });
+            expect(scene.counts).toMatchObject({ unmerged: 1, regroups: 1 });
+            const switched = moved.map((instance, index) => (index === 0 ? { ...instance, objectToWorld: away, static: false } : instance));
+            expectSameHits(scene, await buildTraceScene(inputs.geometries, switched, { build: build(variant), triangleLeaves: variant.triangleLeaves, nodeFormat: variant.nodeFormat }));
             scene.dispose();
         });
     }

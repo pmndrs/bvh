@@ -6,6 +6,7 @@
  * the real gather are checked on GPUs (tests/gpu/pages/scene-trees).
  */
 
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createFakeGpu, type FakeBuffer } from '../../tests/support/fake-gpu.ts';
 import { HOST_INSTANCE_SOURCE_STAND_IN, HOST_INSTANCE_SOURCE_WGSL, HostInstanceTable } from '../../tests/support/host-instance-table.ts';
@@ -477,8 +478,16 @@ describe('the GPU top level with an instance source and records of its own (merg
         const own = topLevelGatherWgsl();
         const sourced = topLevelGatherWgsl(HOST_INSTANCE_SOURCE_WGSL);
         const mixed = topLevelGatherWgsl(HOST_INSTANCE_SOURCE_WGSL, { mergedRecords: true });
+        // The gather without the option is the text origin/main (b4d8961, 0.1.2) compiled, byte for byte: its sha256,
+        // taken from that checkout's topLevelGatherWgsl() and topLevelGatherWgsl(HOST_INSTANCE_SOURCE_WGSL).
+        const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+        expect(sha256(own)).toBe('afa619ac5b485e65f60c3719bcf5a3708ebceabd94e965f0ff263ad3ba578012');
+        expect(sha256(sourced)).toBe('bcee2d91ca04dc14a6c4adc009702e6055e03e4251730d8287fe2f17b94ad242');
         // The option needs a source: without one it changes nothing.
         expect(topLevelGatherWgsl(undefined, { mergedRecords: true })).toBe(own);
+        // A merged source slot's instance is not live, whatever the source says (the GPU pages catch a gather that forgets).
+        expect(mixed).toContain(['var instance = bvhGatherSourceInstance(slot);', '    if (bvhGatherSourceMerged(slot)) {', '        instance.live = false;', '    }', '    return instance;'].join('\n'));
+        expect(mixed).toContain('return word < arrayLength(&bvhGatherMergedSources) && (bvhGatherMergedSources[word] & (1u << (slot & 31u))) != 0u;');
         expect(topLevelGatherWgsl(HOST_INSTANCE_SOURCE_WGSL, { mergedRecords: false })).toBe(sourced);
         const kernel = (wgsl: string) => wgsl.slice(wgsl.indexOf('@compute'));
         expect(kernel(mixed)).toBe(kernel(own).replace('bvhGatherSourceInstance(slot)', 'bvhGatherRecordInstance(slot)').replace('bvhGatherSourceTransform(slot)', 'bvhGatherRecordTransform(slot)'));
