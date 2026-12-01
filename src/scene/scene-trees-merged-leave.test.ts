@@ -106,13 +106,17 @@ async function disagreements(scene: SceneTrees, instances: readonly SceneInstanc
     return problems;
 }
 
-/** An addInstance scene with the starting instances added and their trees placed (one group, members 0-3). */
-async function ownScene(options: Partial<SceneTreesOptions> = {}, flagged = false) {
+/**
+ * An addInstance scene with the starting instances added and their trees placed (one group, members 0-3). `fresh`:
+ * each mesh gets arrays of its own (copies of GEOMETRIES, returned as `geometries`), which a test may overwrite.
+ */
+async function ownScene(options: Partial<SceneTreesOptions> = {}, flagged = false, fresh = false) {
     const gpu: FakeGpu = createFakeGpu({}, { features: ['subgroups'], kernels: { ...SCENE_KERNELS, bvhTopLevelGather: gatherStandIn } });
     const pool = new HeldPool();
     const scene = await SceneTrees.create(gpu.device, { gpuFirstTrees: false, workers: pool, topLevel: 'cpu', weld: false, ...options });
     // `flagged`: every other triangle carries the filter flag (the hits, with no filter, are the same).
-    const meshes = GEOMETRIES.map((geometry) => scene.addMesh(flagged ? withFlags(geometry) : geometry));
+    const geometries = GEOMETRIES.map((geometry) => (flagged ? withFlags(geometry) : fresh ? copyOf(geometry) : geometry));
+    const meshes = geometries.map((geometry) => scene.addMesh(geometry));
     const instances = startingInstances();
     const handles = instances.map((instance) => scene.addInstance({ ...instance, mesh: meshes[instance.meshSlot], static: instance.meshSlot < 4 }));
     const frame = () => {
@@ -125,10 +129,19 @@ async function ownScene(options: Partial<SceneTreesOptions> = {}, flagged = fals
     frame();
     expect(scene.counts).toMatchObject({ mergedGroups: 1, mergedInstances: 4 });
     expect(await disagreements(scene, instances)).toEqual([]);
-    return { gpu, pool, scene, meshes, instances, handles, frame };
+    return { gpu, pool, scene, meshes, instances, handles, frame, geometries };
 }
 
 const isGroupGeometry = (geometry: MeshGeometry) => !GEOMETRIES.includes(geometry);
+/** The geometry in arrays of its own. */
+const copyOf = (geometry: MeshGeometry): MeshGeometry => ({ positions: geometry.positions.slice(), indices: geometry.indices?.slice() ?? null });
+/** The caller reuses a merged-away mesh's arrays: garbage positions, every index 0 (in range, so a build from them runs). */
+function overwrite(geometry: MeshGeometry): void {
+    geometry.positions.fill(1234.5);
+    geometry.indices?.fill(0);
+}
+/** The geometry a mesh keeps while its builds wait (a merged-away mesh's, until its instance leaves). */
+const keptGeometry = (scene: SceneTrees, mesh: number) => (scene as unknown as { meshes: Map<number, { geometry: MeshGeometry | null }> }).meshes.get(mesh)!.geometry;
 /** The geometry with the filter flag on every other triangle (fresh arrays). */
 function withFlags(geometry: MeshGeometry): MeshGeometry {
     const triangles = (geometry.indices?.length ?? geometry.positions.length / 3) / 3;
@@ -454,7 +467,7 @@ function recordOf(scene: SceneTrees, instanceIndex: number): number[] {
 }
 
 /** A scene reading a host table, its static slots merged (slots 0-3), trees placed. */
-async function sourcedScene(topLevel: 'auto' | 'cpu', options: Partial<SceneTreesOptions> = {}) {
+async function sourcedScene(topLevel: 'auto' | 'cpu', options: Partial<SceneTreesOptions> = {}, fresh = false) {
     const gpu: FakeGpu = createFakeGpu({}, { features: ['subgroups'], kernels: { ...SCENE_KERNELS, bvhTopLevelGather: gatherMergedRecordsStandIn(HOST_INSTANCE_SOURCE_STAND_IN) } });
     const host = new HostInstanceTable(gpu.device, 32);
     const source = host.source();
@@ -462,7 +475,8 @@ async function sourcedScene(topLevel: 'auto' | 'cpu', options: Partial<SceneTree
     const pool = new HeldPool();
     const warnings: string[] = [];
     const scene = await SceneTrees.create(gpu.device, { gpuFirstTrees: false, workers: pool, topLevel, mergeStaticInstances: true, instanceSource: source, warn: (message) => warnings.push(message), ...options });
-    GEOMETRIES.forEach((geometry, mesh) => scene.addMesh(geometry, { handle: mesh }));
+    const geometries = GEOMETRIES.map((geometry) => (fresh ? copyOf(geometry) : geometry));
+    geometries.forEach((geometry, mesh) => scene.addMesh(geometry, { handle: mesh }));
     const instances = startingInstances();
     instances.forEach((instance, slot) => host.write(slot, instance, instance.meshSlot < 4));
     const frame = (changes?: SceneTreesUpdateOptions) => {
@@ -475,7 +489,7 @@ async function sourcedScene(topLevel: 'auto' | 'cpu', options: Partial<SceneTree
     frame();
     expect(scene.counts).toMatchObject({ mergedGroups: 1, mergedInstances: 4 });
     expect(await disagreements(scene, instances)).toEqual([]);
-    return { gpu, host, snapshot, pool, scene, instances, frame, warnings };
+    return { gpu, host, snapshot, pool, scene, instances, frame, warnings, geometries };
 }
 
 const traced = (flags: number) => (flags & (INSTANCE_FLAG.visible | INSTANCE_FLAG.contributesToGi)) === (INSTANCE_FLAG.visible | INSTANCE_FLAG.contributesToGi);
@@ -603,5 +617,78 @@ describe('merged static instances leave their groups, through an instance source
         expect(() => plain.update(gpu.createEncoder(), { staticChanged: [0] })).toThrow(/instanceSource/);
         plain.update(gpu.createEncoder(), { staticChanged: [] });
         plain.dispose();
+    });
+});
+
+describe('copyMergedGeometry: a merged-away mesh keeps a copy of its arrays, so the caller may reuse its own', () => {
+    for (const triangleLeaves of ['records', 'indexed'] as const) {
+        it(`addInstance, load-time group (${triangleLeaves}): arrays overwritten after the merge, the leaver's tree is built from the original geometry`, async () => {
+            const { scene, instances, handles, frame, geometries } = await ownScene({ copyMergedGeometry: true, triangleLeaves }, false, true);
+            expect(scene.meshStatus(0).mergedInto).toBe(0);
+            overwrite(geometries[0]);
+            const moved = instances.map((instance, index) => (index === 0 ? { ...instance, objectToWorld: moveOf(95) } : instance));
+            scene.setTransform(handles[0], moved[0].objectToWorld);
+            frame();
+            await scene.whenBuilt();
+            frame();
+            expect(scene.instanceStatus(handles[0])).toEqual({ mergedInto: null, leaving: null });
+            expect(scene.meshStatus(0).builtBy).toBe('tinybvh');
+            expect(await disagreements(scene, moved)).toEqual([]);
+            scene.dispose();
+        });
+    }
+
+    it('addInstance, late group: a mesh merged at a later update keeps a copy too', async () => {
+        const { scene, instances, frame } = await ownScene({ copyMergedGeometry: true }, false, true);
+        // Two new meshes (copies of meshes 2 and 3's geometry), one static instance each: they merge into a new group.
+        const late: SceneInstance[] = [2, 3].map((meshSlot, index) => ({ meshSlot, instanceIndex: 500 + index, objectToWorld: moveOf(96 + index) }));
+        const arrays = late.map((instance) => copyOf(GEOMETRIES[instance.meshSlot]));
+        const meshes = arrays.map((geometry) => scene.addMesh(geometry));
+        const handles = late.map((instance, index) => scene.addInstance({ mesh: meshes[index], objectToWorld: instance.objectToWorld, instanceIndex: instance.instanceIndex, static: true }));
+        frame();
+        await scene.whenBuilt();
+        frame();
+        expect(scene.meshStatus(meshes[0]).mergedInto).not.toBeNull();
+        expect(scene.meshStatus(meshes[0]).mergedInto).not.toBe(0);
+        const all = [...instances, ...late];
+        expect(await disagreements(scene, all)).toEqual([]);
+        overwrite(arrays[0]);
+        const moved = all.map((instance) => (instance === late[0] ? { ...instance, objectToWorld: moveOf(98) } : instance));
+        scene.setTransform(handles[0], moved[instances.length].objectToWorld);
+        frame();
+        await scene.whenBuilt();
+        frame();
+        expect(scene.instanceStatus(handles[0]).mergedInto).toBeNull();
+        expect(await disagreements(scene, moved)).toEqual([]);
+        scene.dispose();
+    });
+
+    it('instance source: arrays overwritten after the merge, the slot that leaves gets its tree from the original geometry', async () => {
+        const { host, scene, instances, frame, geometries } = await sourcedScene('cpu', { copyMergedGeometry: true }, true);
+        overwrite(geometries[1]);
+        const moved = instances.map((instance, index) => (index === 1 ? { ...instance, objectToWorld: moveOf(99) } : instance));
+        host.write(1, moved[1], true);
+        frame({ instancesChanged: true, staticChanged: [1] });
+        await scene.whenBuilt();
+        frame();
+        expect(scene.instanceStatus(1).mergedInto).toBeNull();
+        expect(await disagreements(scene, moved)).toEqual([]);
+        scene.dispose();
+    });
+
+    it("the default keeps the caller's arrays by reference (no copy): the arrays a merged-away mesh keeps are the ones given", async () => {
+        const { scene, geometries } = await ownScene({}, false, true);
+        expect(scene.meshStatus(0).mergedInto).toBe(0);
+        expect(keptGeometry(scene, 0)!.positions).toBe(geometries[0].positions);
+        expect(keptGeometry(scene, 0)!.indices).toBe(geometries[0].indices);
+        scene.dispose();
+        // With the option, the kept arrays are the scene's own, with the same contents.
+        const copied = await ownScene({ copyMergedGeometry: true }, false, true);
+        const kept = keptGeometry(copied.scene, 0)!;
+        expect(kept.positions).not.toBe(copied.geometries[0].positions);
+        expect(kept.positions).toEqual(copied.geometries[0].positions);
+        expect(kept.indices).not.toBe(copied.geometries[0].indices);
+        expect(kept.indices).toEqual(copied.geometries[0].indices);
+        copied.scene.dispose();
     });
 });

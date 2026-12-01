@@ -108,13 +108,15 @@ exactly the same rays. On Sponza, steps per surface ray drop from 113.8 to 70.3,
   the main thread for good (a group's next version is sliced from it when an instance leaves, and combinations from
   it): about 23-27 bytes per triangle (indices 12, source ids 11, flags 4 when the meshes have them) plus 12 per vertex,
   so 170-190 MB for Sponza's 5.7-million-triangle group, and two versions while a regroup or combination builds.
-- **Your arrays, by reference.** A merged-away mesh keeps the geometry you gave `addMesh` (or `replaceMesh`), by
-  reference, for as long as it is merged away: when its instance leaves its group, perhaps long after the first update,
-  its own tree is built from those arrays. **Don't change or reuse them** while the mesh is merged away (an indexed
-  scene that welds keeps its own welded copy and doesn't read yours). Copying them at the merge would keep the "read at
-  the next update" promise at the cost of a second copy of every merged mesh's geometry (about 100 MB on Sponza), so
-  `SceneTrees` doesn't. It is the rule the GPU-only fallback already has (a mesh's geometry is kept until its GPU tree
-  is in), for longer.
+- **Your arrays, by reference.** By default a merged-away mesh keeps the geometry you gave `addMesh` (or
+  `replaceMesh`), by reference, for as long as it is merged away: when its instance leaves its group, perhaps long
+  after the first update, its own tree is built from those arrays. **Don't change or reuse them** while the mesh is
+  merged away (an indexed scene that welds keeps its own welded positions and indices, but still reads your triangle
+  flags and materials). It is the rule the GPU-only fallback already has (a mesh's geometry is kept until its GPU tree
+  is in), for longer. A host that reuses its arrays sets `copyMergedGeometry: true`: each merged-away mesh's geometry is
+  copied at the update that merges it, and your arrays are free from then on. The copy costs about 12 bytes per vertex
+  plus the index bytes of every merged-away mesh (roughly 100 MB on Sponza), on the main thread while it is merged away.
+  With `transferGeometry` too, the copy is what moves into the worker when the instance leaves; your arrays stay whole.
 - **Bookkeeping.** Each removed group (dissolved or combined) leaves one entry in a map of retired generations, so a
   late tree of it is never placed; a few bytes per group, for the scene's life.
 - **One batch.** A merged Sponza is one GPU batch of 5.7 million triangles, whatever the [build-peak cap](/builders/fallbacks-and-limits#the-build-peak-cap).

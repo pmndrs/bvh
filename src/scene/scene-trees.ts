@@ -322,9 +322,29 @@ export interface SceneTreesOptions {
      * Move each mesh's geometry arrays into the worker instead of copying them
      * (the caller's arrays are empty afterwards). Default false. Merged groups'
      * geometry is the scene's own: a welded copy (indexed scenes) moves, and
-     * the world-space arrays a later regroup slices are copied.
+     * the world-space arrays a later regroup slices are copied. A merged-away
+     * mesh's arrays move when its instance leaves and its tree builds: the
+     * caller's own by default, the scene's copy with
+     * {@link copyMergedGeometry} (the caller's arrays then stay whole).
      */
     readonly transferGeometry?: boolean;
+    /**
+     * Copy a merged-away mesh's geometry at the update that merges it
+     * (`mergeStaticInstances`: load-time and later groups, `addInstance`'s or
+     * an instance source's), so the caller may change or reuse its arrays from
+     * then on. Default false: the mesh keeps the caller's arrays **by
+     * reference** for as long as it is merged away, and builds its own tree
+     * from them when its instance leaves, perhaps long after the first update:
+     * **don't change or reuse the arrays of a merged-away mesh** then. The copy
+     * costs about 12 bytes per vertex plus the index bytes (plus 4 bytes per
+     * triangle of flags and the materials, when the mesh has them) for every
+     * merged-away mesh, kept on the main thread while it is merged away:
+     * roughly 100 MB on Sponza. An indexed scene that welds already keeps its
+     * own positions and indices (the weld's), so only its flags and materials
+     * are copied. With {@link transferGeometry} the copy is what moves into the
+     * worker when the instance leaves.
+     */
+    readonly copyMergedGeometry?: boolean;
     /**
      * Merge static instances (see the file comment). Default true (false
      * with an {@link instanceSource}, whose snapshot marks its static slots:
@@ -870,6 +890,17 @@ interface PlacedTree {
     readonly generation: number;
 }
 
+/** A merged-away mesh's geometry in arrays of the scene's own (`copyMergedGeometry`); `welded`: positions and indices already are. */
+function copyCallerArrays(geometry: MeshGeometry, welded: boolean): MeshGeometry {
+    const materials = geometry.triangleMaterials;
+    return {
+        positions: welded ? geometry.positions : geometry.positions.slice(),
+        indices: welded || !geometry.indices ? geometry.indices : geometry.indices.slice(),
+        triangleFlags: geometry.triangleFlags ? geometry.triangleFlags.slice() : geometry.triangleFlags,
+        ...(materials ? { triangleMaterials: ArrayBuffer.isView(materials) ? (materials as Uint16Array | Uint32Array).slice() : Array.from(materials) } : {}),
+    };
+}
+
 interface MeshSlot {
     readonly slot: number;
     /** Deforms: refit from poses, never merged. */
@@ -881,6 +912,8 @@ interface MeshSlot {
     merge: GroupVersion | null;
     /** Kept until the builds start. Indexed: welded (unless deforming or `weld: false`). */
     geometry: MeshGeometry | null;
+    /** `geometry`'s positions and indices are the scene's own (the weld's), not the caller's. */
+    readonly weldedArrays: boolean;
     /** Indexed: where the mesh's positions sit in the positions buffer, once the builds started. */
     vertices: { offset: number; count: number } | null;
     readonly triangleCount: number;
@@ -1171,6 +1204,7 @@ export class SceneTrees {
     private readonly pool: BvhWorkerPool;
     private readonly ownsPool: boolean;
     private readonly transferGeometry: boolean;
+    private readonly copyMergedGeometry: boolean;
     private readonly mergeStatic: boolean;
     private readonly gpuMaxDepth: number;
     /** Every mesh is also built by tinybvh (`refine`, default false: GPU trees stay, tinybvh builds what the GPU refuses). */
@@ -1344,6 +1378,7 @@ export class SceneTrees {
         if (!(maxBatchBytes > 0)) throw new RangeError(`gpuMaxBatchBytes must be a positive number of bytes (Infinity: no cap), got ${maxBatchBytes}`);
         this.maxBatchBytes = maxBatchBytes === Infinity ? undefined : maxBatchBytes;
         this.transferGeometry = options.transferGeometry ?? false;
+        this.copyMergedGeometry = options.copyMergedGeometry ?? false;
         this.appPositions = options.positionsBuffer ?? null;
         if (this.appPositions && options.mergeStaticInstances === true) {
             throw new RangeError("SceneTrees: positionsBuffer can't merge static instances (a merged group's world-space vertices are not in the app's buffer); leave mergeStaticInstances out or false");
@@ -1522,7 +1557,8 @@ export class SceneTrees {
      * `transferGeometry`). Returns the mesh's handle. A mesh whose only
      * instance merges (`mergeStaticInstances`) keeps the arrays, by reference,
      * while it is merged away, and builds its own tree from them when that
-     * instance leaves its group: don't change them until then.
+     * instance leaves its group: don't change them until then, or set
+     * `copyMergedGeometry` (the scene keeps a copy from the merge on).
      */
     addMesh(geometry: MeshGeometry, options: SceneMeshOptions = {}): number {
         this.checkLive();
@@ -1713,6 +1749,7 @@ export class SceneTrees {
             group,
             merge: null,
             geometry: welded,
+            weldedArrays: welded !== geometry,
             vertices: null,
             triangleCount,
             bounds: geometryBounds(geometry.positions),
@@ -2690,7 +2727,9 @@ export class SceneTrees {
             const mesh = meshSlots[index];
             const at = plan.groups.findIndex((candidate) => candidate.sources.some((source) => source.meshIndex === index));
             if (at < 0) return;
-            // Its geometry stays: should its instance leave the group, the mesh gets a tree of its own from it.
+            // Its geometry stays: should its instance leave the group, the mesh gets a tree of its own from it. The caller's
+            // arrays by reference, or (copyMergedGeometry) a copy, so the caller may reuse its own from now on.
+            if (this.copyMergedGeometry) mesh.geometry = copyCallerArrays(mesh.geometry!, mesh.weldedArrays);
             mesh.mergedInto = made[at];
             this.newMeshes = this.newMeshes.filter((slot) => slot !== mesh.slot);
             // A tree the app placed for it has nothing left to serve.
