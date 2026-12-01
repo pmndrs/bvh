@@ -440,8 +440,12 @@ describe('merged static instances leave their groups, through an instance source
         const cpu = buildTopLevel([{ instanceIndex: 400, nodeOffset: mesh.nodeOffset, triangleOffset: mesh.triangleOffset, meshBounds: [0, 0, 0, 0, 0, 0], objectToWorld: moved.objectToWorld }]);
         expect(recordOf(scene, 400)).toEqual(Array.from(new Uint32Array(cpu.buffer, TOP_LEVEL_HEADER_WORDS * 4, INSTANCE_RECORD_WORDS)));
         expect(scene.counts).toMatchObject({ mergedInstances: 3, unmerged: 1, regroups: 1 });
-        // Moves and staticChanged took no snapshot of their own.
-        expect(snapshot.mock.calls.length).toBe(snapshots);
+        // The update that first named the merged slot took one snapshot (which mesh the slot uses now); moves took none.
+        expect(snapshot.mock.calls.length).toBe(snapshots + 1);
+        host.write(0, { ...moved, objectToWorld: moveOf(88) }, true);
+        frame({ instancesChanged: true, staticChanged: [0] });
+        frame({ instancesChanged: true });
+        expect(snapshot.mock.calls.length).toBe(snapshots + 1);
         scene.dispose();
     });
 
@@ -478,6 +482,44 @@ describe('merged static instances leave their groups, through an instance source
         frame();
         expect(await disagreements(scene, [instances[0], instances[2], moved, instances[4]])).toEqual([]);
         expect(scene.counts).toMatchObject({ mergedInstances: 2, unmerged: 2 });
+        scene.dispose();
+    });
+
+    it("a slot named in staticChanged that the host gave another (new) mesh: the switch waits for that mesh's tree, and its old mesh is not built", async () => {
+        const { host, pool, scene, instances, frame } = await sourcedScene('cpu');
+        // A new mesh (mesh 2's geometry, a copy) under handle 7; the host points slot 0 at it. No set change: the slot stays.
+        const copy = { positions: GEOMETRIES[2].positions.slice(), indices: GEOMETRIES[2].indices?.slice() ?? null };
+        scene.addMesh(copy, { handle: 7 });
+        pool.holds = (geometry) => geometry === copy;
+        host.write(0, { ...instances[0], meshSlot: 7 }, true);
+        frame({ instancesChanged: true, staticChanged: [0] });
+        await settle();
+        frame();
+        frame();
+        // Its new mesh's tree is held: rays still see slot 0 where it merged (not missing), and its old mesh built nothing.
+        expect(scene.instanceStatus(0).leaving).toBe('changed');
+        expect(await disagreements(scene, instances)).toEqual([]);
+        expect(pool.asked.includes(GEOMETRIES[0])).toBe(false);
+        pool.release();
+        await scene.whenBuilt();
+        frame();
+        expect(scene.instanceStatus(0).mergedInto).toBeNull();
+        // Mesh 7 holds mesh 2's geometry.
+        expect(await disagreements(scene, instances.map((instance, index) => (index === 0 ? { ...instance, meshSlot: 2 } : instance)))).toEqual([]);
+        scene.dispose();
+    });
+
+    it("a slot named in staticChanged that the host pointed at another merged slot's mesh: that mesh gets a tree of its own, and the slot is seen on it", async () => {
+        const { host, scene, instances, frame } = await sourcedScene('cpu');
+        // Slot 0 now uses slot 1's mesh (merged away): no set change is reported.
+        host.write(0, { ...instances[0], meshSlot: 1 }, true);
+        frame({ instancesChanged: true, staticChanged: [0] });
+        await scene.whenBuilt();
+        frame();
+        expect(scene.instanceStatus(0).mergedInto).toBeNull();
+        expect(scene.instanceStatus(1).mergedInto).not.toBeNull();
+        expect(scene.meshStatus(1).builtBy).toBe('tinybvh');
+        expect(await disagreements(scene, instances.map((instance, index) => (index === 0 ? { ...instance, meshSlot: 1 } : instance)))).toEqual([]);
         scene.dispose();
     });
 

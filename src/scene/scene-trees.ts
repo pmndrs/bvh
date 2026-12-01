@@ -717,7 +717,10 @@ export interface SceneTreesUpdateOptions {
      * Each one that is merged leaves its group: rays see it where it merged
      * until the update that places its group's tree without it (and its own
      * mesh's tree, if it had none), and from that update on as your table has
-     * it. Slots that aren't merged are ignored. Removed slots need no naming:
+     * it (with the mesh your table names for it then: an update that names
+     * a slot still merged takes one snapshot, shared with the rest of the
+     * update, to learn it). Slots that aren't merged, or already leaving, are
+     * ignored, and take no snapshot. Removed slots need no naming:
      * the snapshot of the set change says they went. A merged slot that
      * changes without being named here is seen at the next set change's
      * snapshot (reported once through `warn`); until then rays keep seeing it
@@ -956,6 +959,8 @@ interface MergedMember {
     readonly key: number;
     /** The mesh it was merged from. */
     readonly mesh: number;
+    /** The mesh it is traced with once it leaves: `mesh`, or with an instance source the one the snapshot names now. */
+    leaveMesh: number;
     readonly instanceIndex: number;
     /** The group whose mesh holds its triangles. */
     group: number;
@@ -2641,7 +2646,8 @@ export class SceneTrees {
             const { id } = this.newGroup({ merge, keys });
             merge.sources.forEach((source, index) => {
                 const input = inputs[source.inputIndex];
-                this.members.set(keys[index], { key: keys[index], mesh: meshSlots[source.meshIndex].slot, instanceIndex: source.instanceIndex, group: id, flags: input.flags, objectToWorld: input.objectToWorld, leaving: null });
+                const mesh = meshSlots[source.meshIndex].slot;
+                this.members.set(keys[index], { key: keys[index], mesh, leaveMesh: mesh, instanceIndex: source.instanceIndex, group: id, flags: input.flags, objectToWorld: input.objectToWorld, leaving: null });
                 if (this.instanceSource) this.setSourceEmptied(keys[index], true);
                 else this.dirtyInstances.add(keys[index]);
             });
@@ -2750,10 +2756,15 @@ export class SceneTrees {
      * record goes into the top level now, emptied, so a shape holds it by
      * then.
      */
-    private leave(member: MergedMember, reason: 'changed' | 'removed'): void {
-        if (member.leaving === 'removed' || member.leaving === reason) return;
+    private leave(member: MergedMember, reason: 'changed' | 'removed', mesh = member.leaveMesh): void {
+        if (member.leaving === 'removed') return;
+        // The mesh it is traced with from the switch: its own, or (an instance source) the one the snapshot names now.
+        if (reason === 'changed') {
+            member.leaveMesh = mesh;
+            this.unmergeAway(mesh);
+        }
+        if (member.leaving === reason) return;
         member.leaving = reason;
-        if (reason === 'changed') this.unmergeAway(member.mesh);
         // A combination that would take its group in is dropped: the group's own next version goes first.
         const replacedBy = this.groups.get(member.group)?.replacedBy;
         if (replacedBy !== undefined && replacedBy !== null) this.cancelCombination(this.groups.get(replacedBy)!);
@@ -2860,7 +2871,7 @@ export class SceneTrees {
     /** A leaving member can be traced on its own from this update: see {@link groupTreeWaits}. */
     private leaverReady(member: MergedMember, placedNow: ReadonlySet<number>): boolean {
         if (member.leaving === 'removed') return true;
-        const mesh = this.meshes.get(member.mesh);
+        const mesh = this.meshes.get(member.leaveMesh);
         if (mesh && !this.hasCurrentTree(mesh) && !placedNow.has(mesh.slot) && this.treeComing(mesh)) return false;
         if (!this.gpuTopLevel) return true;
         return this.gpuTopLevel.inShape(member.key, this.instanceSource ? 'source' : 'own');
@@ -2881,7 +2892,7 @@ export class SceneTrees {
         // A merged-away mesh only it used is merged away no more: it keeps its geometry and no tree, and builds when an
         // instance uses it again (addInstance, a source's snapshot, replaceMesh), or goes with removeMesh.
         const mesh = this.meshes.get(member.mesh);
-        if (member.leaving === 'removed' && mesh) mesh.mergedInto = null;
+        if (mesh && (member.leaving === 'removed' || member.leaveMesh !== member.mesh)) mesh.mergedInto = null;
         this.cpuTopLevelStale = true;
     }
 
@@ -2936,21 +2947,36 @@ export class SceneTrees {
      * use (they get trees of their own).
      */
     private followSource(staticChanged: ArrayLike<number> | undefined, setChanged: boolean): void {
+        // Merged slots named for the first time: the snapshot says which mesh each is traced with from its switch (one
+        // snapshot in such an update, shared with the rest of it; slots already leaving or not merged take none).
+        const named: MergedMember[] = [];
         for (let index = 0; index < (staticChanged?.length ?? 0); index++) {
             const member = this.members.get(staticChanged![index]);
-            if (member) this.leave(member, 'changed');
+            if (member && !member.leaving) named.push(member);
         }
-        if (!setChanged || this.members.size === 0) return;
+        if (named.length === 0 && (!setChanged || this.members.size === 0)) return;
         const snapshot = this.mergeSnapshot();
-        if (!snapshot) return;
+        if (!snapshot) {
+            // No snapshot (reported): they leave for the meshes they merged from.
+            for (const member of named) this.leave(member, 'changed');
+            return;
+        }
         const at = new Map<number, number>();
         snapshot.slots.forEach((slot, index) => at.set(slot, index));
+        for (const member of named) {
+            const index = at.get(member.key);
+            if (index === undefined) this.leave(member, 'removed');
+            else this.leave(member, 'changed', snapshot.meshSlots[index]);
+        }
+        if (!setChanged) return;
         for (const member of [...this.members.values()]) {
             const index = at.get(member.key);
             if (index === undefined) {
                 this.leave(member, 'removed');
                 continue;
             }
+            // A leaving slot given yet another mesh since: its switch waits for that one.
+            if (member.leaving === 'changed' && snapshot.meshSlots[index] !== member.leaveMesh) this.leave(member, 'changed', snapshot.meshSlots[index]);
             if (member.leaving) continue;
             const same =
                 snapshot.meshSlots[index] === member.mesh &&
@@ -2963,7 +2989,7 @@ export class SceneTrees {
                 this.sourceChangeWarned = true;
                 this.warn(`@pmndrs/bvh: SceneTrees: source slot ${member.key} was merged and changed without staticChanged naming it; it leaves its group, and rays saw it where it merged until now`);
             }
-            this.leave(member, 'changed');
+            this.leave(member, 'changed', snapshot.meshSlots[index]);
         }
         for (let index = 0; index < snapshot.slots.length; index++) {
             if (!this.members.has(snapshot.slots[index])) this.unmergeAway(snapshot.meshSlots[index]);

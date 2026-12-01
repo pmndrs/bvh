@@ -28,7 +28,9 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
   of its own instead of throwing. No opt-out: the throws only ever stopped a call the caller meant (code that needs to
   know uses `instanceStatus`), and nothing in the package relied on them (`/three`'s sync never moves or removes
   merged objects). The cost a wrong `static: true` now has is a rebuild of its group instead of an error.
-  With an instance source, `update(encoder, { staticChanged })` names the static slots that changed; removed slots and
+  With an instance source, `update(encoder, { staticChanged })` names the static slots that changed (an update that
+  names a slot still merged takes one snapshot, to learn the mesh the slot uses now; the switch waits for that mesh's
+  tree); removed slots and
   unnamed changes are found in the set change's snapshot (the latter reported once through `warn`). New:
   `SceneInstanceStatus.leaving`, `counts.unmerged`, `counts.regroups`; `instanceStatus` knows a removed instance until
   its group's switch. `whenBuilt` waits for a group's next version that can start. Merged groups' world-space

@@ -139,7 +139,9 @@ trees.update(frame, { instanceSetChanged: true, instancesChanged: true, staticCh
   see it where it merged until the switch, and from then on as your table has it. Its record stays empty until then,
   even once its mesh has a tree. Removed slots need no naming: the set change's snapshot says they went. A slot that
   changes without being named is caught at the next set change's snapshot (reported once through `warn`); until then
-  rays see it where it merged. `staticChanged` takes no snapshot.
+  rays see it where it merged. An update whose `staticChanged` names a slot that is still merged takes one snapshot
+  (shared with the rest of the update) to learn which mesh the slot uses now: the switch waits for that mesh's tree,
+  and a mesh only merged slots used gets one. Naming slots that aren't merged (or already leaving) takes none.
 - **Source slots below 2^31**: the top level's records name your slots as `2 * slot` and its own as `2 * slot + 1`.
 - Mesh handles you choose (`addMesh(geometry, { handle })`) win over a group's entry in the top level's mesh table:
   the group's entry moves to a free one, at the next update.
