@@ -2420,9 +2420,20 @@ export class SceneTrees {
                 failure ??= error;
             }
         }
-        // Groups every member left go, in an update where those members can be traced on their own (after the placements above).
+        // The groups a combination placed above replaces go, and groups every member left go, in an update where those
+        // members can be traced on their own (after the placements above).
         for (const group of this.replacedGroups.splice(0)) this.removeGroup(group);
         this.dissolveGroups();
+        // A placement above may let a group's next version start (leaves asked while the one placed built): it starts in
+        // this update, so nothing the scene asked for itself waits for an update the caller may not make (whenBuilt).
+        if (this.regroupsToStart()) {
+            this.startRegroups();
+            try {
+                this.startBuilds(encoder);
+            } catch (error) {
+                failure ??= error;
+            }
+        }
         // An update that started no build (every tree the app's) has nothing to report later: a whenBuilt waiting since
         // before it resolves here.
         this.notifyWaiters();
@@ -2740,12 +2751,18 @@ export class SceneTrees {
         this.cpuTopLevelStale = true;
     }
 
-    /** A mesh merged away (only a merged instance used it) is needed again: its builds start at the next update, from the geometry it kept. */
+    /**
+     * A mesh merged away (only a merged instance used it), or left without a
+     * tree when that instance went, is needed again: its builds start at the
+     * next update, from the geometry it kept. A mesh with a tree, or one
+     * coming, needs nothing.
+     */
     private unmergeAway(mesh: number): void {
         const state = this.meshes.get(mesh);
-        if (!state || state.mergedInto === null) return;
+        if (!state || state.group >= 0) return;
         state.mergedInto = null;
-        if (!this.newMeshes.includes(mesh)) this.newMeshes.push(mesh);
+        if (state.geometry === null || this.hasCurrentTree(state) || this.treeComing(state)) return;
+        this.newMeshes.push(mesh);
     }
 
     /** The members whose triangles a group's mesh holds (or will, for a group not placed yet). */
@@ -2842,8 +2859,10 @@ export class SceneTrees {
         this.unmerged++;
         if (this.instanceSource) this.setSourceEmptied(member.key, false);
         else this.dirtyInstances.add(member.key);
-        // A merged-away mesh only it used builds as any mesh does (or goes with removeMesh).
-        if (member.leaving === 'removed') this.unmergeAway(member.mesh);
+        // A merged-away mesh only it used is merged away no more: it keeps its geometry and no tree, and builds when an
+        // instance uses it again (addInstance, a source's snapshot, replaceMesh), or goes with removeMesh.
+        const mesh = this.meshes.get(member.mesh);
+        if (member.leaving === 'removed' && mesh) mesh.mergedInto = null;
         this.cpuTopLevelStale = true;
     }
 
@@ -4255,7 +4274,10 @@ export class SceneTrees {
             // A combination's switch: its members are its own from now, and the groups it took in go after the placements.
             for (const key of version.keys) {
                 const member = this.members.get(key);
-                if (member) member.group = group.id;
+                if (!member) continue;
+                member.group = group.id;
+                const mesh = this.meshes.get(member.mesh);
+                if (mesh && mesh.mergedInto !== null) mesh.mergedInto = group.id;
             }
             for (const id of group.replaces) {
                 const replaced = this.groups.get(id);

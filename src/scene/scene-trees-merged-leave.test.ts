@@ -125,6 +125,8 @@ async function ownScene(options: Partial<SceneTreesOptions> = {}) {
 }
 
 const isGroupGeometry = (geometry: MeshGeometry) => !GEOMETRIES.includes(geometry);
+/** A promise that must settle within a second: a waiter that needs an update nobody makes would hang. */
+const withinTime = <T>(promise: Promise<T>) => Promise.race([promise, new Promise<T>((_, reject) => setTimeout(() => reject(new Error('still waiting after 1 s')), 1000))]);
 const moveOf = (seed: number): Mat4 => randomAffine(createRandom(seed), { extent: 4 });
 
 describe('merged static instances leave their groups', () => {
@@ -211,8 +213,18 @@ describe('merged static instances leave their groups', () => {
         // Re-masked: the ray masks see it as an ordinary instance of mask 0x0f.
         const masked = RAYS.slice(0, 300).map((ray) => ({ ...ray, mask: 0xf0 }));
         expect(await disagreements(scene, now, masked)).toEqual([]);
-        // The removed one's handle is free again.
+        // The removed one's mesh (merged away) keeps no tree and starts no build: the waiters need no other update.
+        expect(scene.meshStatus(0)).toMatchObject({ mergedInto: null, builtBy: null });
+        await withinTime(scene.whenRefined());
+        await withinTime(scene.whenBuilt());
+        // The removed one's handle is free again; its mesh builds when an instance uses it again.
         expect(scene.addInstance({ mesh: 4, objectToWorld: moveOf(73) })).toBe(handles[0]);
+        const again = { ...instances[0], objectToWorld: moveOf(78) };
+        scene.addInstance({ mesh: 0, objectToWorld: again.objectToWorld, instanceIndex: again.instanceIndex });
+        frame();
+        await scene.whenBuilt();
+        frame();
+        expect(scene.meshStatus(0).builtBy).toBe('tinybvh');
         scene.dispose();
     });
 
@@ -231,11 +243,11 @@ describe('merged static instances leave their groups', () => {
         // whenBuilt waits for the version building, not for the next (it starts at the update that places this one).
         await scene.whenBuilt();
         frame();
-        // Instance 0 has left; instance 2 is still seen where it merged, its group's next version starting.
+        // Instance 0 has left; instance 2 is still seen where it merged, its group's next version started in that same update.
         expect(scene.counts).toMatchObject({ regroups: 1, unmerged: 1 });
         expect(scene.instanceStatus(handles[2]).leaving).toBe('changed');
         expect(await disagreements(scene, [...first.slice(0, 2), instances[2], ...first.slice(3)])).toEqual([]);
-        frame();
+        // So whenBuilt needs no other update to see it through.
         await scene.whenBuilt();
         frame();
         expect(scene.counts).toMatchObject({ regroups: 2, unmerged: 2, mergedInstances: 2 });

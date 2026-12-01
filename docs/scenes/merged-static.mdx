@@ -103,8 +103,10 @@ exactly the same rays. On Sponza, steps per surface ray drop from 113.8 to 70.3,
 - **Build time.** One big build replaces many small ones, and one build can't spread over the worker pool. tinybvh took
   1.53 s for merged Sponza (Node, M5 Pro), against 1.25 s for the per-mesh builds summed (54 ms for the largest).
   `SceneTrees` builds the merged mesh on the GPU first, like any mesh, and tinybvh's in a worker.
-- **CPU memory while it builds.** The merge plan holds world-space positions and indices plus 11 bytes per triangle of
-  source ids: 161.6 MiB on Sponza, until the tree is built.
+- **CPU memory.** The merge plan holds world-space positions and indices plus 11 bytes per triangle of source ids:
+  161.6 MiB on Sponza. `buildTraceScene` lets it go once the tree is built. `SceneTrees` keeps each group's (a group's
+  next version is sliced from it when an instance leaves, and combinations from it), and the merged-away meshes'
+  geometry (a mesh whose instance leaves gets its own tree from it): references to your arrays, unless you drop them.
 - **One batch.** A merged Sponza is one GPU batch of 5.7 million triangles, whatever the [build-peak cap](/builders/fallbacks-and-limits#the-build-peak-cap).
 - **Precision.** Merged triangles are stored in world space as f32. At 10 km from the origin the f32 step is about
   1 mm. Merge only what sits near the origin, or re-centre the world first.
