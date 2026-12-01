@@ -32,8 +32,9 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
   unnamed changes are found in the set change's snapshot (the latter reported once through `warn`). New:
   `SceneInstanceStatus.leaving`, `counts.unmerged`, `counts.regroups`; `instanceStatus` knows a removed instance until
   its group's switch. `whenBuilt` waits for a group's next version that can start. Merged groups' world-space
-  geometry stays on the CPU (a regroup slices it): it is no longer moved into tinybvh's worker (it is copied), which
-  keeps it on the main thread with `refine: true` or without `subgroups`; merged-away meshes keep their geometry.
+  geometry stays on the CPU (a regroup slices it): a records scene's group geometry is copied into tinybvh's worker
+  instead of moved, which keeps it on the main thread with `refine: true` or without `subgroups`; an indexed scene's
+  welded copy (with flags of its own) still moves. Merged-away meshes keep their geometry.
 - **Merged static instances through an instance source**: `SceneTrees` with an `instanceSource` merges static
   instances when asked (`mergeStaticInstances: true`; it stays off by default with a source, and no longer throws).
   The source's snapshot marks static slots in a new optional `static` array. The GPU top level keeps the merged

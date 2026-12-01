@@ -1677,7 +1677,10 @@ export class SceneTrees {
     private newMeshSlot(slot: number, group: number, geometry: MeshGeometry, triangleCount: number, deforming = false, materialCodes: Uint16Array | null = null): MeshSlot {
         const previous = this.retiredGenerations.get(slot) ?? 0;
         // Indexed: the exact-bit weld (no coordinate moves). A deforming mesh's pose is copied vertex for vertex, so it stays unwelded.
-        const welded = this.triangleLeaves === 'indexed' && this.weld && !deforming ? weldPositions(geometry) : geometry;
+        let welded = this.triangleLeaves === 'indexed' && this.weld && !deforming ? weldPositions(geometry) : geometry;
+        // A merged group's welded copy gets flags of its own: the weld keeps the input's flags array, and the copy may move
+        // into a worker while the group's version (which a regroup slices) keeps its own.
+        if (group >= 0 && welded !== geometry && welded.triangleFlags) welded = { ...welded, triangleFlags: welded.triangleFlags.slice() };
         return {
             slot,
             deforming,
@@ -2380,23 +2383,32 @@ export class SceneTrees {
         for (const outputs of this.outputsToRelease) this.releaseOutputs(outputs);
         this.outputsToRelease = [];
 
-        if (this.mergeStatic) {
-            // A source's merged slots that changed or went leave their groups (before the merge, so its snapshot is shared).
-            if (this.instanceSource) this.followSource(options.staticChanged, this.sourceChanges.setChanged);
-            // Static instances of the meshes whose builds start now merge into new groups (the first update: every mesh's).
-            const made = this.planMerges();
-            if (this.updates === 1) {
-                this.firstGroups = made;
-                this.placeMergedTreesNow();
-            }
-            // Groups with members leaving start their next version (built from this update on, as new geometry is).
-            this.startRegroups();
-            // Small groups of one size tier are combined, one combination at a time.
-            this.combineGroups();
-        }
         // A failure from here on is thrown at the end, after the rest of the update has run on the trees that are placed:
         // moves, poses, a removed mesh and the top level must not wait for a tree that can't be placed. The first one wins.
         let failure: unknown = null;
+        if (this.mergeStatic) {
+            try {
+                // A source's merged slots that changed or went leave their groups (before the merge, so its snapshot is shared).
+                if (this.instanceSource) this.followSource(options.staticChanged, this.sourceChanges.setChanged);
+                // Static instances of the meshes whose builds start now merge into new groups (the first update: every mesh's).
+                const made = this.planMerges();
+                if (this.updates === 1) {
+                    this.firstGroups = made;
+                    this.placeMergedTreesNow();
+                }
+            } catch (error) {
+                failure = error;
+            }
+            // Groups with members leaving start their next version (built from this update on, as new geometry is); a
+            // group whose start fails stays asked for, and is tried again at the next update.
+            failure ??= this.startRegroups();
+            // Small groups of one size tier are combined, one combination at a time (tried again at a later update).
+            try {
+                this.combineGroups();
+            } catch (error) {
+                failure ??= error;
+            }
+        }
         if (this.newMeshes.length > 0) {
             this.loadStartedAt ??= performance.now();
             try {
@@ -2427,7 +2439,7 @@ export class SceneTrees {
         // A placement above may let a group's next version start (leaves asked while the one placed built): it starts in
         // this update, so nothing the scene asked for itself waits for an update the caller may not make (whenBuilt).
         if (this.regroupsToStart()) {
-            this.startRegroups();
+            failure ??= this.startRegroups();
             try {
                 this.startBuilds(encoder);
             } catch (error) {
@@ -2778,8 +2790,13 @@ export class SceneTrees {
      * for bit from the current version (`combineStaticGroups`), built as a
      * new generation of the group's mesh, as `replaceMesh` builds new geometry.
      * A group every member leaves gets no version: it goes ({@link dissolveGroups}).
+     *
+     * Each group on its own: one whose start throws stays asked for (it is
+     * tried again at the next update) and the others start. Returns the first
+     * failure, for the update to throw at its end.
      */
-    private startRegroups(): void {
+    private startRegroups(): unknown {
+        let failure: unknown = null;
         for (const id of [...this.regroupAsked]) {
             const group = this.groups.get(id);
             const state = group && this.meshes.get(groupKey(id));
@@ -2789,25 +2806,28 @@ export class SceneTrees {
             }
             // The version building (or waiting to be placed) goes first.
             if (!this.hasCurrentTree(state)) continue;
-            this.regroupAsked.delete(id);
-            const version = state.merge!;
-            const stays = version.keys.map((key) => !this.members.get(key)?.leaving);
-            if (stays.every(Boolean)) continue;
-            if (!stays.some(Boolean)) {
-                group.dissolving = true;
-                continue;
+            try {
+                const version = state.merge!;
+                const stays = version.keys.map((key) => !this.members.get(key)?.leaving);
+                if (!stays.some(Boolean)) group.dissolving = true;
+                else if (!stays.every(Boolean)) {
+                    const kept = new Set(version.merge.sources.filter((_, index) => stays[index]));
+                    const merge = combineStaticGroups([{ group: version.merge, keep: (source) => kept.has(source) }])!;
+                    this.newGroupVersion(group, state, { merge, keys: version.keys.filter((_, index) => stays[index]) });
+                }
+                this.regroupAsked.delete(id);
+            } catch (error) {
+                failure ??= new Error(`@pmndrs/bvh: SceneTrees: merged group ${id}'s next version could not start (tried again at the next update): ${describe(error)}`);
             }
-            const kept = new Set(version.merge.sources.filter((_, index) => stays[index]));
-            const merge = combineStaticGroups([{ group: version.merge, keep: (source) => kept.has(source) }])!;
-            this.newGroupVersion(group, state, { merge, keys: version.keys.filter((_, index) => stays[index]) });
         }
+        return failure;
     }
 
-    /** A group's next version: a new generation of its mesh, whose builds start at this update (or the next). */
+    /** A group's next version: a new generation of its mesh, whose builds start at this update (or the next). Nothing changes if it throws. */
     private newGroupVersion(group: MergedGroup, state: MeshSlot, version: GroupVersion): void {
+        const next = this.newMeshSlot(state.slot, group.id, version.merge.geometry, version.merge.sourceInstances.length);
         state.abort?.abort();
         this.retirePositions(state);
-        const next = this.newMeshSlot(state.slot, group.id, version.merge.geometry, version.merge.sourceInstances.length);
         next.generation = state.generation + 1;
         next.merge = version;
         this.meshes.set(state.slot, next);
@@ -3259,8 +3279,10 @@ export class SceneTrees {
         // A capped GPU build that hasn't uploaded this mesh yet still reads its arrays: copy them into the worker instead.
         // Deleted first, whatever the rest says: an entry left behind would outlive the build.
         const readsLater = this.gpuReadsGeometryLater.delete(state.slot);
-        // A merged group's geometry moves unless it is its version's own arrays, which a later regroup slices (an indexed group's welded copy is not).
-        const groupArrays = state.merge !== null && geometry.positions === state.merge.merge.geometry.positions;
+        // A merged group's geometry moves only when it shares no array with its version's, which a later regroup slices (an
+        // indexed group's welded copy, whose flags are its own, moves; a records group's geometry is the version's, copied).
+        const own = state.merge?.merge.geometry;
+        const groupArrays = own !== undefined && [geometry.positions, geometry.indices, geometry.triangleFlags].some((array) => array && (array === own.positions || array === own.indices || array === own.triangleFlags));
         const transferInput = ((state.group >= 0 && !groupArrays) || this.transferGeometry) && !readsLater && !groupArrays;
         const finished = (bvh: MeshBvh | null): void => {
             this.pendingTinybvh--;

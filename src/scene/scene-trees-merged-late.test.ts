@@ -85,13 +85,19 @@ async function disagreements(scene: SceneTrees, placed: readonly Placed[]): Prom
     return problems;
 }
 
-async function ownScene(options: Partial<SceneTreesOptions> = {}) {
+/** The geometry with the filter flag on every other triangle (fresh arrays; the hits, with no filter, are the same). */
+function withFlags(geometry: MeshGeometry): MeshGeometry {
+    const triangles = (geometry.indices?.length ?? geometry.positions.length / 3) / 3;
+    return { positions: geometry.positions.slice(), indices: geometry.indices?.slice() ?? null, triangleFlags: Uint32Array.from({ length: triangles }, (_, triangle) => triangle % 2) };
+}
+
+async function ownScene(options: Partial<SceneTreesOptions> = {}, flagged = false) {
     const gpu: FakeGpu = createFakeGpu({}, { features: ['subgroups'], kernels: { ...SCENE_KERNELS, bvhTopLevelGather: gatherStandIn } });
     const pool = new HeldPool();
     const builds: SceneBuildEvent[] = [];
     const scene = await SceneTrees.create(gpu.device, { gpuFirstTrees: false, workers: pool, topLevel: 'cpu', weld: false, onBuild: (event) => builds.push(event), ...options });
     const handles = new Map<Placed, number>();
-    const add = (instance: Placed, isStatic = true) => handles.set(instance, scene.addInstance({ mesh: scene.addMesh(instance.geometry), objectToWorld: instance.objectToWorld, instanceIndex: instance.instanceIndex, static: isStatic }));
+    const add = (instance: Placed, isStatic = true) => handles.set(instance, scene.addInstance({ mesh: scene.addMesh(flagged ? withFlags(instance.geometry) : instance.geometry), objectToWorld: instance.objectToWorld, instanceIndex: instance.instanceIndex, static: isStatic }));
     const frame = () => {
         const encoder = gpu.createEncoder();
         scene.update(encoder);
@@ -108,13 +114,15 @@ const groupBuilds = (builds: readonly SceneBuildEvent[]) => {
 };
 
 describe('merging after the first update', () => {
-    const variants: { name: string; triangleLeaves: TriangleLeaves }[] = [
+    // The pool moves its inputs as real workers do; the welded, flagged indexed scene moves each group's welded copy.
+    const variants: { name: string; triangleLeaves: TriangleLeaves; weld?: boolean; flagged?: boolean }[] = [
         { name: 'records', triangleLeaves: 'records' },
         { name: 'indexed', triangleLeaves: 'indexed' },
+        { name: 'indexed, welded, triangle flags', triangleLeaves: 'indexed', weld: true, flagged: true },
     ];
     for (const variant of variants) {
         it(`late statics join new groups, never a built one; four of a tier are combined, the first update's big group is never rebuilt, and rays see each once at every frame (${variant.name})`, async () => {
-            const { builds, scene, add, frame, handles } = await ownScene({ triangleLeaves: variant.triangleLeaves });
+            const { builds, scene, add, frame, handles } = await ownScene({ triangleLeaves: variant.triangleLeaves, ...(variant.weld ? { weld: true } : {}) }, variant.flagged);
             FIRST.forEach((instance) => add(instance));
             frame();
             await scene.whenBuilt();

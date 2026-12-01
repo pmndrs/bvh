@@ -104,11 +104,12 @@ async function disagreements(scene: SceneTrees, instances: readonly SceneInstanc
 }
 
 /** An addInstance scene with the starting instances added and their trees placed (one group, members 0-3). */
-async function ownScene(options: Partial<SceneTreesOptions> = {}) {
+async function ownScene(options: Partial<SceneTreesOptions> = {}, flagged = false) {
     const gpu: FakeGpu = createFakeGpu({}, { features: ['subgroups'], kernels: { ...SCENE_KERNELS, bvhTopLevelGather: gatherStandIn } });
     const pool = new HeldPool();
     const scene = await SceneTrees.create(gpu.device, { gpuFirstTrees: false, workers: pool, topLevel: 'cpu', weld: false, ...options });
-    const meshes = GEOMETRIES.map((geometry) => scene.addMesh(geometry));
+    // `flagged`: every other triangle carries the filter flag (the hits, with no filter, are the same).
+    const meshes = GEOMETRIES.map((geometry) => scene.addMesh(flagged ? withFlags(geometry) : geometry));
     const instances = startingInstances();
     const handles = instances.map((instance) => scene.addInstance({ ...instance, mesh: meshes[instance.meshSlot], static: instance.meshSlot < 4 }));
     const frame = () => {
@@ -125,6 +126,11 @@ async function ownScene(options: Partial<SceneTreesOptions> = {}) {
 }
 
 const isGroupGeometry = (geometry: MeshGeometry) => !GEOMETRIES.includes(geometry);
+/** The geometry with the filter flag on every other triangle (fresh arrays). */
+function withFlags(geometry: MeshGeometry): MeshGeometry {
+    const triangles = (geometry.indices?.length ?? geometry.positions.length / 3) / 3;
+    return { positions: geometry.positions.slice(), indices: geometry.indices?.slice() ?? null, triangleFlags: Uint32Array.from({ length: triangles }, (_, triangle) => triangle % 2) };
+}
 /** A promise that must settle within a second: a waiter that needs an update nobody makes would hang. */
 const withinTime = <T>(promise: Promise<T>) => Promise.race([promise, new Promise<T>((_, reject) => setTimeout(() => reject(new Error('still waiting after 1 s')), 1000))]);
 const moveOf = (seed: number): Mat4 => randomAffine(createRandom(seed), { extent: 4 });
@@ -264,6 +270,40 @@ describe('merged static instances leave their groups', () => {
         frame();
         // Mesh 3 now holds mesh 1's geometry: instance 3 traces it.
         expect(await disagreements(scene, instances.map((instance, index) => (index === 3 ? { ...instance, meshSlot: 1 } : instance)))).toEqual([]);
+        scene.dispose();
+    });
+
+    it('an indexed scene that welds, with triangle flags, under a pool that moves its inputs: a regroup and a combination slice arrays that never moved', async () => {
+        const { scene, instances, handles, frame } = await ownScene({ triangleLeaves: 'indexed', weld: true }, true);
+        const moved = instances.map((instance, index) => (index === 1 ? { ...instance, objectToWorld: moveOf(84) } : instance));
+        scene.setTransform(handles[1], moved[1].objectToWorld);
+        expect(() => frame()).not.toThrow();
+        await scene.whenBuilt();
+        frame();
+        expect(scene.counts).toMatchObject({ regroups: 1, unmerged: 1 });
+        expect(await disagreements(scene, moved)).toEqual([]);
+        scene.dispose();
+    });
+
+    it("a regroup that fails to start: the rest of the update still runs (placements, the top level), the failure is thrown at its end, and the next update starts it", async () => {
+        const { scene, instances, handles, frame } = await ownScene();
+        const moved = instances.map((instance, index) => (index === 2 ? { ...instance, objectToWorld: moveOf(85) } : instance));
+        scene.setTransform(handles[2], moved[2].objectToWorld);
+        // A new instance of the dynamic mesh in the same update: its record must reach the top level although the regroup fails.
+        const extra = { ...instances[4], instanceIndex: 499, objectToWorld: moveOf(86) };
+        scene.addInstance({ mesh: 4, objectToWorld: extra.objectToWorld, instanceIndex: 499 });
+        const start = vi.spyOn(scene as unknown as { newGroupVersion: (...args: unknown[]) => void }, 'newGroupVersion').mockImplementationOnce(() => {
+            throw new Error('the regroup failed to start');
+        });
+        expect(() => frame()).toThrow(/the regroup failed to start/);
+        expect(scene.instanceStatus(handles[2]).leaving).toBe('changed');
+        expect(await disagreements(scene, [...instances, extra])).toEqual([]);
+        start.mockRestore();
+        frame();
+        await scene.whenBuilt();
+        frame();
+        expect(scene.counts).toMatchObject({ regroups: 1, unmerged: 1 });
+        expect(await disagreements(scene, [...moved, extra])).toEqual([]);
         scene.dispose();
     });
 

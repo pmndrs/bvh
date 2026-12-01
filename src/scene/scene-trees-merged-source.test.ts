@@ -15,6 +15,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFakeGpu, type FakeBuffer, type FakeGpu } from '../../tests/support/fake-gpu.ts';
+import { HeldPool } from '../../tests/support/held-pool.ts';
 import { HOST_INSTANCE_SOURCE_STAND_IN, HostInstanceTable } from '../../tests/support/host-instance-table.ts';
 import { SCENE_KERNELS } from '../../tests/support/scene-stand-ins.ts';
 import { gatherMergedRecordsStandIn } from '../../tests/support/top-level-gather.ts';
@@ -71,7 +72,8 @@ async function sourcedScene(options: Partial<SceneTreesOptions> = {}) {
     const host = new HostInstanceTable(gpu.device, 64);
     const source = host.source();
     const snapshot = vi.spyOn(source, 'snapshot');
-    const scene = await SceneTrees.create(gpu.device, { gpuFirstTrees: false, workers: { worker: 'never' }, mergeStaticInstances: true, instanceSource: source, ...options });
+    // A pool that moves its inputs as real workers do (tests/support/held-pool.ts).
+    const scene = await SceneTrees.create(gpu.device, { gpuFirstTrees: false, workers: new HeldPool(), mergeStaticInstances: true, instanceSource: source, ...options });
     const meshes = GEOMETRIES.map((geometry, mesh) => scene.addMesh(geometry, { handle: mesh }));
     const frame = (changes?: SceneTreesUpdateOptions) => {
         const encoder = gpu.createEncoder();
