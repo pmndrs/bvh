@@ -292,6 +292,7 @@ export {
     DEFAULT_GPU_MAX_BATCH_BYTES,
     SCENE_WORKER_IDLE_TIMEOUT_MS,
     GPU_TREE_MAX_DEPTH,
+    MERGED_GROUP_FAN_IN,
     SceneTrees,
     type GpuTreeOutputsMode,
     type SceneInstanceChange,

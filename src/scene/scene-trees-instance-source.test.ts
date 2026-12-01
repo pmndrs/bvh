@@ -286,7 +286,8 @@ describe('SceneTrees with an instance source', () => {
         expect(() => plain.update(gpu.createEncoder(), { instanceSetChanged: true })).toThrow(/instanceSource/);
         plain.update(gpu.createEncoder(), { instancesChanged: false });
         plain.dispose();
-        await expect(SceneTrees.create(gpu.device, { instanceSource: (sourced as unknown as { instanceSource: never }).instanceSource, mergeStaticInstances: true })).rejects.toThrow(/merge static/);
+        // Merging is off unless asked for with a source (asking is scene-trees-merged-source.test.ts's): this scene merges nothing.
+        expect((sourced as unknown as { mergeStatic: boolean }).mergeStatic).toBe(false);
 
         // No instance names any mesh here, yet every mesh is waited for: the scene can't see the host's instances.
         frameSourced();

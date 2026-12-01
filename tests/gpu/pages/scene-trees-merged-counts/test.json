@@ -1,0 +1,5 @@
+{
+    "description": "Merged static instances through an instance source, counted: SceneTrees with gi's options (instanceSource, refine false, f32 nodes) over a bench scene (Sponza; ?scene=<id>), every slot static, with and without mergeStaticInstances; surface and air rays through the counted walk (steps, instances entered, nodes, triangle tests: counts, not times). Fails if hit or miss differs on more than 0.01% of rays, or the same closest hit is named on fewer than 99.5%. Needs the bench assets.",
+    "timeoutMs": 300000,
+    "manual": true
+}

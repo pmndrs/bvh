@@ -20,15 +20,17 @@
  *   removed and added again). It is cheap for a scene that didn't change, but
  *   it walks every object: call it when the scene's contents change, not every frame.
  * - **Static instances** (`static` option) never get a `setTransform` or
- *   `setInstance` from the sync; with `mergeStaticInstances` SceneTrees would
- *   throw for them. Their state at the first sync is what rays see.
+ *   `setInstance` from the sync (with `mergeStaticInstances`, one would take
+ *   the instance out of its merged group and rebuild the group). Their state
+ *   at the first sync is what rays see.
  * - **Merged static content can't change.** Once `SceneTrees.update` merged
  *   an object's static instances (`mergeStaticInstances`), removing the
  *   object or changing its geometry, draw range, groups or materials is
  *   skipped: the merged triangles stay as they were, and `sync()` warns once
  *   per object. Static means static; mark objects that may go away
  *   `static: false`. A new object on a geometry whose mesh was merged away
- *   gets that mesh added again.
+ *   uses that mesh again (SceneTrees builds it a tree from the geometry it
+ *   kept).
  *
  * - **Skinned and morphed meshes** (with a `renderer`): a `SkinnedMesh`, or a
  *   mesh with position morph targets, is added as a deforming mesh of its own
@@ -329,7 +331,7 @@ export class SceneTreesObject3DSync {
         return this.instances.size;
     }
 
-    /** Meshes the sync can still share (a mesh merged away is no longer counted). */
+    /** Meshes the sync holds (a mesh merged away included: a new instance of its geometry uses it again). */
     get meshCount(): number {
         return this.meshes.size;
     }
@@ -403,12 +405,8 @@ export class SceneTreesObject3DSync {
             }
             for (const instance of toAdd) {
                 const meshKey = meshKeys.get(instance)!;
+                // A merged-away mesh is used again as it is: SceneTrees keeps its geometry and builds it a tree for the new instance.
                 let mesh = this.meshes.get(meshKey);
-                if (mesh && this.trees.meshStatus?.(mesh.handle).mergedInto != null) {
-                    // SceneTrees dropped its geometry at the merge: a new instance needs the mesh again.
-                    this.meshes.delete(meshKey);
-                    mesh = undefined;
-                }
                 if (!mesh) {
                     mesh = meshKey === instance.meshKey ? this.addPlainMesh(instance) : this.addPosedMesh(instance, meshKey);
                     this.meshes.set(meshKey, mesh);
@@ -552,7 +550,7 @@ export class SceneTreesObject3DSync {
 
     /**
      * Removes every instance and mesh the sync added from the SceneTrees,
-     * except merged static instances (SceneTrees can't remove them) and their meshes.
+     * except merged static instances (the sync leaves merged content as it is) and their meshes.
      */
     dispose(): void {
         if (this.disposed) return;

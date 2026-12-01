@@ -19,7 +19,7 @@ only instances added with `static: true` are candidates. A scene that marks noth
 const trees = await SceneTrees.create(device); // mergeStaticInstances is on by default
 room.forEach((geometry, index) => {
     const mesh = trees.addMesh(geometry);
-    // static: never moves. Merged at the first update when its mesh has no other instance.
+    // static: never moves. Merged at the update that starts its mesh's builds, when the mesh has no other instance.
     trees.addInstance({ mesh, objectToWorld: matrices[index], static: true });
 });
 ```
@@ -27,10 +27,30 @@ room.forEach((geometry, index) => {
 ## What merges
 
 An instance with `static: true`, whose mesh no other instance uses, with an invertible transform, visible and
-contributing to GI, added before the first update. Merged instances are grouped by mask; each group becomes one mesh
-with one identity-transform instance. Everything else stays a normal instance in the same top level.
+contributing to GI, added no later than the update that starts its mesh's builds (the first update, for a scene loaded
+before it). Merged instances are grouped by mask; each group becomes one mesh with one identity-transform instance.
+Everything else stays a normal instance in the same top level.
 
-Meshes used more than once never merge: copying them would cost memory per copy.
+Meshes used more than once never merge: copying them would cost memory per copy. An instance of a mesh that already
+has (or had) a tree never merges: it may have been traced on its own already, and merging it would hide it until its
+group's tree came.
+
+## Scenes that stream in
+
+Statics that arrive after the first update merge too, into **new groups of their own** (one per mask per update),
+never into a group that is already built: a scene that streams in never rebuilds a big group for a few new triangles.
+Until its group's first tree is placed, a new static is not traced, as a new instance waits for its mesh's first tree.
+
+Many small groups overlap as many small instances do, so they are **combined on a budget**: when
+`MERGED_GROUP_FAN_IN` (4) settled groups of one mask fall in one size tier (`floor(log4(triangles))`), they are
+combined into one group of the next tier. The combination is built as a new group; rays see its members through the
+four groups until the update that places it, which removes them (on the GPU top level, once the shape holds its
+record). One combination is in flight at a time, and a member that leaves one of the four drops it.
+
+The cost: each triangle is rebuilt once per tier it climbs, so a stream of T triangles costs O(T log T) rebuilt
+triangles in all (16 statics of 8 triangles: 5 combinations, 256 triangles rebuilt), and a mask keeps at most 3 groups
+per tier. The first update's groups are never rebuilt for late statics. `counts.groupsCombined` counts the
+combinations.
 
 ## Hits stay exact
 
@@ -48,7 +68,9 @@ triangle (RTX 3060 Laptop, Sponza and Bistro interior).
 Since merging is on by default, `static: true` now means "merged" for any instance whose mesh it doesn't share. Before
 2026-11-13 it changed nothing unless `mergeStaticInstances` was turned on. Check what you mark:
 
-- `SceneTrees`: moving, hiding, re-masking or removing a merged instance throws.
+- `SceneTrees`: moving, hiding, re-masking, re-materialing, reshaping or removing a merged instance takes it out of
+  its group, and the group is rebuilt without it ([Merged instances that change](/scenes/runtime-changes#merged-instances-that-change)).
+  Before 2026-12 these calls threw. It works, but a rebuild of the group is the price of a wrong mark.
 - `SceneTreesObject3DSync` (`/three`): changes to a merged object (removal, new geometry, draw range, groups or
   materials) are skipped with one warning per object, and rays keep seeing it as merged.
 - `mergeStaticGeometry` (and `buildTraceScene`) throw if two static instances that would merge share an
@@ -56,9 +78,8 @@ Since merging is on by default, `static: true` now means "merged" for any instan
 
 `mergeStaticInstances: false` keeps every instance an ordinary one.
 
-The source transforms are baked into the merged geometry. In `SceneTrees`, moving, hiding, re-masking or removing a
-merged instance throws. With `buildTraceScene`, only assembling again notices that a merged source moved; nothing
-checks between assemblies. Never refit a merged range: its corners are in world space.
+The source transforms are baked into the merged geometry. With `buildTraceScene`, only assembling again notices that a
+merged source moved; nothing checks between assemblies. Never refit a merged range: its corners are in world space.
 
 ## Measured
 
@@ -82,11 +103,69 @@ exactly the same rays. On Sponza, steps per surface ray drop from 113.8 to 70.3,
 - **Build time.** One big build replaces many small ones, and one build can't spread over the worker pool. tinybvh took
   1.53 s for merged Sponza (Node, M5 Pro), against 1.25 s for the per-mesh builds summed (54 ms for the largest).
   `SceneTrees` builds the merged mesh on the GPU first, like any mesh, and tinybvh's in a worker.
-- **CPU memory while it builds.** The merge plan holds world-space positions and indices plus 11 bytes per triangle of
-  source ids: 161.6 MiB on Sponza, until the tree is built.
+- **CPU memory.** The merge plan holds world-space positions and indices plus 11 bytes per triangle of source ids:
+  161.6 MiB on Sponza. `buildTraceScene` lets it go once the tree is built. `SceneTrees` keeps each group's version on
+  the main thread for good (a group's next version is sliced from it when an instance leaves, and combinations from
+  it): about 23-27 bytes per triangle (indices 12, source ids 11, flags 4 when the meshes have them) plus 12 per vertex,
+  so 170-190 MB for Sponza's 5.7-million-triangle group, and two versions while a regroup or combination builds.
+- **Your arrays, by reference.** By default a merged-away mesh keeps the geometry you gave `addMesh` (or
+  `replaceMesh`), by reference, for as long as it is merged away: when its instance leaves its group, perhaps long
+  after the first update, its own tree is built from those arrays. **Don't change or reuse them** while the mesh is
+  merged away (an indexed scene that welds keeps its own welded positions and indices, but still reads your triangle
+  flags and materials). It is the rule the GPU-only fallback already has (a mesh's geometry is kept until its GPU tree
+  is in), for longer. A host that reuses its arrays sets `copyMergedGeometry: true`: each merged-away mesh's geometry is
+  copied at the update that merges it, and your arrays are free from then on. The copy costs about 12 bytes per vertex
+  plus the index bytes of every merged-away mesh (roughly 100 MB on Sponza), on the main thread while it is merged away.
+  With `transferGeometry` too, the copy is what moves into the worker when the instance leaves; your arrays stay whole.
+- **Bookkeeping.** Each removed group (dissolved or combined) leaves one entry in a map of retired generations, so a
+  late tree of it is never placed; a few bytes per group, for the scene's life.
 - **One batch.** A merged Sponza is one GPU batch of 5.7 million triangles, whatever the [build-peak cap](/builders/fallbacks-and-limits#the-build-peak-cap).
 - **Precision.** Merged triangles are stored in world space as f32. At 10 km from the origin the f32 step is about
   1 mm. Merge only what sits near the origin, or re-centre the world first.
+
+## Through an instance source
+
+A scene whose instances come from [your own instance table](/scenes/scene-trees#your-own-instance-table) merges too,
+when you ask for it (`mergeStaticInstances: true`; with a source it is off by default). Your snapshot marks the slots
+that never move, in an optional `static` array (one entry per instance, non-zero for static), and the rules above
+pick the ones that merge: a slot whose mesh no other slot of the snapshot uses, visible, contributing and invertible.
+
+{/* snippet: merged-source */}
+```ts
+// Your snapshot marks the slots that never move: snapshot().static[i] = 1 (the other arrays as before).
+const trees = await SceneTrees.create(device, { instanceSource: source, mergeStaticInstances: true });
+// An update that reports new slots merges the static ones whose meshes start building in it. Static slots
+// you changed in your table since the last update (moved, hidden, another mesh) leave their groups.
+trees.update(frame, { instanceSetChanged: true, instancesChanged: true, staticChanged: movedStatics });
+```
+
+- **Nothing is read back and nothing more is submitted.** The merge reads the snapshot the update takes anyway (one per
+  update, shared with the top-level shape build). The groups' records live in a small table the top level keeps beside
+  yours: each record of the top level names a slot of your table or of its own, and your WGSL is unchanged.
+- **A merged slot's record stays empty**: a bit per slot, which the gather checks before your
+  `bvhGatherSourceInstance` answer counts, so a merged instance is never traced twice, even when its mesh has a tree.
+  The slot stays in the top-level shape, so it can come back with no new shape.
+- **Changes to a merged slot**: name it in `update(encoder, { staticChanged: [slot] })` in the update after you moved,
+  hid, re-masked, re-materialed it or gave it another mesh in your table. It leaves its group as `addInstance`'s
+  merged instances do ([Merged instances that change](/scenes/runtime-changes#merged-instances-that-change)): rays
+  see it where it merged until the switch, and from then on as your table has it. Its record stays empty until then,
+  even once its mesh has a tree. Removed slots need no naming: the set change's snapshot says they went. A slot that
+  changes without being named is caught at the next set change's snapshot (reported once through `warn`); until then
+  rays see it where it merged. An update whose `staticChanged` names a slot that is still merged takes one snapshot
+  (shared with the rest of the update) to learn which mesh the slot uses now: the switch waits for that mesh's tree,
+  and a mesh only merged slots used gets one. Naming slots that aren't merged (or already leaving) takes none.
+- **Source slots below 2^31**: the top level's records name your slots as `2 * slot` and its own as `2 * slot + 1`.
+- Mesh handles you choose (`addMesh(geometry, { handle })`) win over a group's entry in the top level's mesh table:
+  the group's entry moves to a free one, at the next update.
+- `instanceStatus(slot)` takes your slot.
+
+Counted through an instance source (`scene-trees-merged-counts`, manual: `SceneTrees` with gi's options, every slot
+static, against the same scene unmerged; steps of the walk's loop per ray, counts not times; RTX 3060 Laptop,
+2026-12-01): Sponza surface rays, closest hit 118.3 to 85.7 steps (instances entered 9.77 to 1.00), any hit 22.8 to
+29.9; air rays 38.5 to 34.4 (closest), 17.6 to 19.7 (any). Bistro interior surface rays 119.2 to 96.3 (closest), 42.6
+to 43.7 (any). Hit or miss never differed; the closest hit was the same triangle on 99.98-100% of rays (the rest a
+triangle at the same `t`). The merged slots keep their empty records in the shape: 133 records for Sponza's 132 slots
+and one group.
 
 ## Without SceneTrees
 

@@ -105,7 +105,8 @@ for (const handle of sync.meshHandles) nodes += trees.meshStatus(handle).placeme
 
 After `SceneTrees` merged an object's static instances, `sync()` skips removing that object or changing its geometry,
 draw range, groups or materials, and warns once per object (`skipped` in the counts). Mark objects that may go away
-`static: false`.
+`static: false`. A new object on the geometry of a merged object uses its mesh again: `SceneTrees` builds that mesh a
+tree from the geometry it kept (no second mesh of the same geometry).
 
 ## Without SceneTrees
 

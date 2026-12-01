@@ -107,3 +107,29 @@ export function gatherStandIn(bindings: ReadonlyMap<number, FakeBinding>, _x = 0
 export function gatherSourceStandIn(source: GatherSourceStandIn): FakeKernel {
     return (_bindings, _x, _y, groups) => gather(groups, source);
 }
+
+/**
+ * The gather with an instance source and records of its own (`mergedRecords`):
+ * `bvhGatherRecordInstance` and `bvhGatherRecordTransform` on the CPU. Odd keys
+ * read the table the class keeps (binding 5), even keys the source, and a source
+ * slot whose bit is set in binding 6 is not live.
+ */
+export function gatherMergedRecordsStandIn(source: GatherSourceStandIn): FakeKernel {
+    const merged = (groups: Groups, slot: number): boolean => {
+        const bits = words(groups.get(0)!, 6);
+        const word = slot >>> 5;
+        return word < bits.length && (bits[word] & (1 << (slot & 31))) !== 0;
+    };
+    const byKey: GatherSourceStandIn = {
+        instance(groups, key) {
+            const slot = key >>> 1;
+            if (key & 1) return ownTable.instance(groups, slot);
+            const [meshSlot, instanceIndex, flags, live] = source.instance(groups, slot);
+            return [meshSlot, instanceIndex, flags, live && !merged(groups, slot)];
+        },
+        transform(groups, key) {
+            return key & 1 ? ownTable.transform(groups, key >>> 1) : source.transform(groups, key >>> 1);
+        },
+    };
+    return (_bindings, _x, _y, groups) => gather(groups, byKey);
+}
