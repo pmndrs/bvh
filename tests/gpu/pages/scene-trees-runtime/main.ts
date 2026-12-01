@@ -10,7 +10,11 @@
  * changes, instance removals, mesh removals (one while its builds still run,
  * which cancels its tinybvh build). tinybvh's trees are held each round, so
  * the new meshes are first traced on their run-time GPU trees: then the GPU
- * walk must agree with the CPU-assembled scene; and again after the swap. Merged instances must refuse to move, hide or go.
+ * walk must agree with the CPU-assembled scene; and again after the swap.
+ * Merged instances that move, hide or go must be seen where they merged until
+ * the update after `whenBuilt` (the switch), then as they are. Each round also
+ * adds two statics late: they merge into a new group, seen from its first
+ * tree, and small groups are combined over the rounds.
  * Each round also gives one mesh with instances new geometry (`replaceMesh`, pmndrs/bvh#9): after the
  * update that starts its builds the walk must still see its old shape, and after its new tree is placed
  * the new one, with its instances as they were.
@@ -78,13 +82,18 @@ await runGpuTest(
         const rays = randomRays(random, 20000, [-14, -14, -14, 14, 14, 14], 0);
         const failures: string[] = [];
         const results: Record<string, unknown> = {};
-        /** The CPU scene of the instances whose mesh has a tree now (or every instance, `settled`). */
+        /** Rays can see the instance: through its merged group's placed tree, or its own mesh's. */
+        const seen = (instance: LiveInstance) => {
+            const group = scene.instanceStatus(instance.handle).mergedInto;
+            return group !== null ? scene.groupStatus(group).builtBy !== null : scene.meshStatus(instance.mesh).builtBy !== null;
+        };
+        /** The CPU scene of the instances rays can see now (or every instance, `settled`). */
         const reference = (onlyPlaced: boolean) => {
             const meshes: MeshGeometry[] = [];
             const meshIndex = new Map<MeshGeometry, number>();
             const instances: TraceSceneInstance[] = [];
             for (const instance of live.values()) {
-                if (onlyPlaced && !merged.has(instance.handle) && scene.meshStatus(instance.mesh).builtBy === null) continue;
+                if (onlyPlaced && !seen(instance)) continue;
                 if (!meshIndex.has(instance.geometry)) {
                     meshIndex.set(instance.geometry, meshes.length);
                     meshes.push(instance.geometry);
@@ -115,25 +124,38 @@ await runGpuTest(
         await settle();
         assert(scene.counts.mergedGroups >= 1, 'nothing merged at load');
         await check('load', false);
-        const mergedHandle = [...merged][0];
-        for (const attempt of [() => scene.setTransform(mergedHandle, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1]), () => scene.setInstance(mergedHandle, { visible: false }), () => scene.removeInstance(mergedHandle)]) {
-            let threw = false;
-            try {
-                attempt();
-            } catch {
-                threw = true;
-            }
-            if (!threw) failures.push('a merged instance accepted a change');
+        // Merged instances that move, hide or go leave their group: rays see them where they merged until the update
+        // that places the group's tree without them (with their own meshes' trees), then as they are now.
+        const [moving, hiding, going] = [...merged];
+        const movedTo = randomAffine(random, { extent: 12 });
+        scene.setTransform(moving, movedTo);
+        scene.setInstance(hiding, { visible: false });
+        scene.removeInstance(going);
+        frame();
+        await check('merged leave, before the switch', false);
+        if (scene.instanceStatus(moving).leaving !== 'changed' || scene.instanceStatus(going).leaving !== 'removed') failures.push('the merged instances are not leaving');
+        await scene.whenBuilt();
+        frame();
+        if (scene.instanceStatus(moving).mergedInto !== null || scene.instanceStatus(hiding).mergedInto !== null || scene.counts.unmerged < 3) {
+            failures.push(`merged leave: no switch at the update after whenBuilt (unmerged ${scene.counts.unmerged})`);
         }
+        live.set(moving, { ...live.get(moving)!, objectToWorld: movedTo });
+        live.set(hiding, { ...live.get(hiding)!, visible: false });
+        live.delete(going);
+        for (const handle of [moving, hiding, going]) merged.delete(handle);
+        await check('merged leave, switched', true);
+        await settle();
+        await check('merged leave, settled', false);
 
         for (let round = 1; round <= 8; round++) {
             const movable = [...live.values()].filter((instance) => !merged.has(instance.handle));
-            // New meshes and instances.
+            // New meshes and instances, and statics that arrive late: they merge into a new group (combined later).
             for (let added = 0; added < 3; added++) {
                 const mesh = addMesh(newGeometry());
                 addInstance(mesh, { material: round });
                 if (added === 0) addInstance(mesh, { mask: 0x1 });
             }
+            const lateStatics = [0, 1].map(() => addInstance(addMesh(newGeometry()), { static: true, material: round + 40 }));
             // Moves, hides, masks, materials.
             for (const instance of movable.slice(0, 6)) {
                 const objectToWorld = randomAffine(random, { extent: 12 });
@@ -175,6 +197,10 @@ await runGpuTest(
             const reshapedGeometry = newGeometry();
             scene.replaceMesh(reshaped, reshapedGeometry);
             frame();
+            for (const handle of lateStatics) {
+                if (scene.instanceStatus(handle).mergedInto === null) failures.push(`round ${round}: a late static did not merge`);
+                else merged.add(handle);
+            }
             await check(`round ${round} reshaped, old tree`, true);
             if (scene.meshStatus(reshaped).builtBy === null) failures.push(`round ${round}: the reshaped mesh lost its old tree before its new one came`);
             await scene.whenBuilt();
@@ -192,7 +218,9 @@ await runGpuTest(
         scene.dispose();
         kernel.destroy();
         if (failures.length > 0) throw new Error(failures.slice(0, 8).join(' | '));
-        return { ...results, swaps: counts.swaps, gpuTreesBuilt: counts.gpuTreesBuilt, mergedGroups: counts.mergedGroups, peakMB: memory.peak / 2 ** 20 };
+        if (counts.groupsCombined === 0) failures.push('eight rounds of late statics combined no groups');
+        if (failures.length > 0) throw new Error(failures.slice(0, 8).join(' | '));
+        return { ...results, swaps: counts.swaps, gpuTreesBuilt: counts.gpuTreesBuilt, mergedGroups: counts.mergedGroups, groupsCombined: counts.groupsCombined, unmerged: counts.unmerged, regroups: counts.regroups, peakMB: memory.peak / 2 ** 20 };
     },
     { requiredFeatures: ['subgroups'] },
 );

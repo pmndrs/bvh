@@ -26,7 +26,7 @@ so a Node script can bake everything ahead of time.
 | A static level: nothing moves | Scene | The top level is baked too | A copy to the GPU |
 | A level with a few moving props | Movable scene, the level `static: true` | The level is merged and baked as one tree; the props stay instances | No tree built; the top level is built on the GPU (few instances) |
 | Many instances that move every frame | Movable scene, nothing static | One tree per mesh, shared by its instances | No tree built; the top level, as any `SceneTrees` builds it every frame |
-| Streaming, or an editor: meshes come and go | A tree per mesh, or a movable scene per part with nothing static | Each part loads on its own | No tree built per part; static instances only merge before the first update |
+| Streaming, or an editor: meshes come and go | A tree per mesh, or a movable scene per part with nothing static | Each part loads on its own | No tree built per part; a part's statics merge into new groups, which are built |
 | Deforming meshes (skinned, morphed) | A tree per mesh, or a movable scene with `deforming` | The rest pose's tree is a start; poses refit it | No first build; refits per pose, and rebuilds when the refit drifts |
 
 A scene file can't take a change: move one instance, and the whole file is stale. A movable scene keeps what doesn't
@@ -204,8 +204,9 @@ A few rules:
 
 - Create the `SceneTrees` with the file's `triangleLeaves` and `nodeFormat`. An indexed scene also needs `weld: false`,
   as with `placeTree`.
-- Load it before the first update for no build. After that (streaming a part in), static instances stay instances, and
-  meshes only they used are built.
+- Load it before the first update for no build. After that (streaming a part in), its static instances merge into new
+  groups of their own, which are built ([Scenes that stream in](/scenes/merged-static#scenes-that-stream-in)); before
+  2026-12 they stayed instances, and the meshes only they used were built.
 - `mergeStaticInstances: false` on the `SceneTrees` does the same: nothing merges, and those meshes are built.
 - `assembleMovableScene(scene)` gives the same scene as a `TraceSceneData`, for `uploadTraceScene` or the CPU walk.
 - A mesh baked with `deforming` keeps an `f32` tree, and its instances never merge.

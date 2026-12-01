@@ -560,10 +560,10 @@ describe('SceneTrees.replaceMesh', () => {
         scene.dispose();
     });
 
-    it('refuses a mesh merged away into a static group, unknown meshes and empty geometry; reshaped before the first update, a mesh merges with its new geometry', async () => {
+    it('a mesh merged away into a static group: its instance leaves the group; refuses unknown meshes and empty geometry; reshaped before the first update, a mesh merges with its new geometry', async () => {
         const { scene, frame } = await setUp({ mergeStaticInstances: true });
         const mergedAway = scene.addMesh(OLD());
-        scene.addInstance({ mesh: mergedAway, objectToWorld: IDENTITY, instanceIndex: 70, static: true });
+        const seventy = scene.addInstance({ mesh: mergedAway, objectToWorld: IDENTITY, instanceIndex: 70, static: true });
         // Static, but its mesh has another instance: not merged, so it can be reshaped.
         const shared = scene.addMesh(OLD());
         scene.addInstance({ mesh: shared, objectToWorld: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 20, 0, 1], static: true });
@@ -579,7 +579,18 @@ describe('SceneTrees.replaceMesh', () => {
         expect(scene.meshStatus(merging).mergedInto).toBe(0);
         // The group holds the old shape under instance 70 and the new one under 71.
         expect(shapes(scene)).toEqual(['70@5.00', '-', '71@4.50', '71@4.50']);
-        expect(() => scene.replaceMesh(mergedAway, NEW())).toThrow(/merged away/);
+        // Reshaping the merged-away mesh (before 2026-12, a throw): instance 70 leaves the group. Rays see its old shape,
+        // merged, until the update that places both the group's tree without it and the mesh's first tree of the new shape.
+        scene.replaceMesh(mergedAway, NEW());
+        expect(scene.instanceStatus(seventy)).toEqual({ mergedInto: 0, leaving: 'changed' });
+        expect(scene.meshStatus(mergedAway).mergedInto).toBeNull();
+        frame();
+        expect(shapes(scene)).toEqual(['70@5.00', '-', '71@4.50', '71@4.50']);
+        await scene.whenRefined();
+        frame();
+        expect(shapes(scene)).toEqual(['70@4.50', '70@4.50', '71@4.50', '71@4.50']);
+        expect(scene.instanceStatus(seventy)).toEqual({ mergedInto: null, leaving: null });
+        expect(scene.counts).toMatchObject({ mergedGroups: 1, mergedInstances: 1, unmerged: 1, regroups: 1 });
         expect(() => scene.replaceMesh(99, NEW())).toThrow(/no mesh 99/);
         expect(() => scene.replaceMesh(shared, { positions: new Float32Array(0) })).toThrow(/no triangles/);
         scene.replaceMesh(shared, NEW());

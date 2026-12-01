@@ -29,6 +29,67 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
   everything on them (`/three`'s `acceleratedRaycast`, `rayCrossings`, `isPointInside`) run the same walk written out
   for one mesh (`src/query/mesh-ray-walk.ts`). The same hits bit for bit; closest hits 2.2-2.6x the old rate on a 100k
   knot (Apple M5, one process). `createCpuTracer` and `CpuSceneBvh` are unchanged.
+- **Merging after the first update, for scenes that stream in.** **Behaviour change:** a static instance added with
+  (or before) a mesh whose builds start in a later update now merges, into a new group of its own (one per mask per
+  update); before, only the first update merged and later statics stayed instances. A group that is built is never
+  rebuilt for late statics. Small groups are combined on a budget: when `MERGED_GROUP_FAN_IN` (4) settled groups of
+  one mask share a size tier (`floor(log4(triangles))`), they are combined into one, built as a new group and placed
+  in the update that removes them (on the GPU top level, once the shape holds its record), one combination at a
+  time; a member that leaves one of them drops the combination. Each triangle is rebuilt once per tier it climbs:
+  O(T log T) for a stream of T triangles. An instance of a mesh that already has (or had) a tree never merges, so
+  nothing traced on its own is ever hidden by a merge. With an instance source the merge reads the snapshot of each
+  update that reports a set change (shared with the shape build). Movable scene files streamed in after the first
+  update merge their statics into new groups too. New: `counts.groupsCombined`, `SceneTrees.mergedGroups`. **Group numbers now have
+  gaps** once groups are combined or go (they are never reused): walk `mergedGroups`, not `0` to
+  `counts.mergedGroups - 1`. The CPU
+  top level now takes a source's reported changes when it rebuilds (they stayed set before; nothing read them).
+- **Merged static instances leave their groups instead of throwing.** **Behaviour change:** `setTransform`,
+  `setInstance` (visibility, `contributesToGi`, mask or material), `removeInstance` and `replaceMesh` on a merged
+  instance (or its merged-away mesh) no longer throw: the instance leaves its group. The group's next version (its
+  world-space triangles without it, copied bit for bit) is built as a new generation of its mesh (GPU first, tinybvh as
+  the fallback), one version at a time. Rays see the instance where it merged until the first update that has the
+  group's new tree, the instance's own mesh tree (a merged-away mesh is built from the geometry it now keeps) and its
+  record in the top level's shape; that update places the tree and traces the instance on its own, so it is never
+  seen twice. It is missing only when its own mesh's builds fail (then it has no tree, as any instance of a mesh whose
+  builds failed). A group's next version that gets no tree (GPU refused, tinybvh failed or too deep) is tried once
+  more; then the group keeps its placed version, its leaving instances seen where they merged, until another of its
+  instances leaves (`counts.regroupsFailed`, `groupStatus(g).nextVersionFailed`, one `warn`). A group every member
+  leaves goes. A merged-away mesh that gets a new instance builds a tree
+  of its own instead of throwing. No opt-out: the throws only ever stopped a call the caller meant (code that needs to
+  know uses `instanceStatus`), and nothing in the package relied on them (`/three`'s sync never moves or removes
+  merged objects). The cost a wrong `static: true` now has is a rebuild of its group instead of an error.
+  With an instance source, `update(encoder, { staticChanged })` names the static slots that changed (an update that
+  names a slot still merged takes one snapshot, to learn the mesh the slot uses now; the switch waits for that mesh's
+  tree); removed slots and
+  unnamed changes are found in the set change's snapshot (the latter reported once through `warn`). New:
+  `SceneInstanceStatus.leaving`, `counts.unmerged`, `counts.regroups`; `instanceStatus` knows a removed instance until
+  its group's switch. `whenBuilt` waits for a group's next version that can start. Merged groups' world-space
+  geometry stays on the CPU (a regroup slices it): a records scene's group geometry is copied into tinybvh's worker
+  instead of moved, which keeps it on the main thread with `refine: true` or without `subgroups`; an indexed scene's
+  welded copy (with flags of its own) still moves. **Merged-away meshes keep the caller's arrays by reference** (the
+  default) and read them when their instance leaves, perhaps long after the first update: don't change or reuse those
+  arrays while the mesh is merged away. New `SceneTreesOptions.copyMergedGeometry` (default false) copies them at the
+  merge instead, so the caller may reuse its arrays, for about 12 bytes per vertex plus the index bytes of every
+  merged-away mesh (roughly 100 MB on Sponza); with `transferGeometry` the copy is what moves when the instance leaves. A group's
+  version stays on the main thread: about 23-27 bytes per triangle plus 12 per vertex (170-190 MB for Sponza's group),
+  two versions while a regroup builds. `/three`'s sync now reuses a merged-away mesh for a new object of its geometry
+  (it added a second mesh, and the first kept its geometry for good).
+- **Merged static instances through an instance source**: `SceneTrees` with an `instanceSource` merges static
+  instances when asked (`mergeStaticInstances: true`; it stays off by default with a source, and no longer throws).
+  The source's snapshot marks static slots in a new optional `static` array. The GPU top level keeps the merged
+  groups' records in a table of its own beside the source's (`GpuTopLevelOptions.mergedRecords`: records name
+  `2 * slot` for a source slot, `2 * slot + 1` for its own) and empties merged source slots' records through a bit per
+  slot (`GpuTopLevel.setSourceSlotMerged`), so a merged instance is never traced twice. No readback and no extra
+  submit: the merge reads the snapshot the update takes anyway, shared with the shape build. The gather of a top
+  level without `mergedRecords` is the same WGSL text as before. `GpuTopLevel.inShape(slot, table)` says whether the
+  shape in use holds a record (an arrived shape counts once swapped in), and `GpuTopLevel.swapArrivedShape` swaps an
+  arrived shape in before the update (SceneTrees does, at the start of its update). `StaticMergeSource` gains `firstVertex` and `vertexCount`.
+- **A merged group's mesh-table entry gives way to a chosen handle**: `addMesh(geometry, { handle })` with a handle a
+  merged group's entry holds moves the entry to a free slot (at the next update) instead of refusing the handle.
+  Merged groups' meshes are no longer mesh handles (`groupStatus`, `mergedGroups` and events' `group` name them).
+- **A mesh with no instance at the first update keeps building** when that update merges: before, it was taken for
+  merged away (no tree, and `addInstance` on it threw).
+
 - **No node room for swaps that never come**: with `refine: false` a GPU tree is final, so the node buffer no longer
   grows by an extra eighth for tinybvh's swaps when GPU trees make it grow.
 - **`SceneTrees.topLevelCounters`**: the GPU top level's counters (shapes built, quality checks and rebuilds, last

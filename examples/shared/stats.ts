@@ -97,7 +97,8 @@ export class SceneTreesLog {
                 // removed since
             }
         }
-        for (let group = 0; group < trees.counts.mergedGroups; group++) add(trees.groupStatus(group));
+        // Group numbers have gaps once groups are combined or go: walk the live ones.
+        for (const group of trees.mergedGroups) add(trees.groupStatus(group));
         return { sah: null, depth, nodes, triangles, bytes: trees.memory.resident };
     }
 }
