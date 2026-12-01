@@ -48,8 +48,9 @@ triangle (RTX 3060 Laptop, Sponza and Bistro interior).
 Since merging is on by default, `static: true` now means "merged" for any instance whose mesh it doesn't share. Before
 2026-11-13 it changed nothing unless `mergeStaticInstances` was turned on. Check what you mark:
 
-- `SceneTrees`: moving, hiding, re-masking or removing a merged instance throws. With an instance source the scene
-  can't refuse your table's changes: a merged slot that moves or goes keeps being traced where it merged.
+- `SceneTrees`: moving, hiding, re-masking, re-materialing, reshaping or removing a merged instance takes it out of
+  its group, and the group is rebuilt without it ([Merged instances that change](/scenes/runtime-changes#merged-instances-that-change)).
+  Before 2026-12 these calls threw. It works, but a rebuild of the group is the price of a wrong mark.
 - `SceneTreesObject3DSync` (`/three`): changes to a merged object (removal, new geometry, draw range, groups or
   materials) are skipped with one warning per object, and rays keep seeing it as merged.
 - `mergeStaticGeometry` (and `buildTraceScene`) throw if two static instances that would merge share an
@@ -57,9 +58,8 @@ Since merging is on by default, `static: true` now means "merged" for any instan
 
 `mergeStaticInstances: false` keeps every instance an ordinary one.
 
-The source transforms are baked into the merged geometry. In `SceneTrees`, moving, hiding, re-masking or removing a
-merged instance throws. With `buildTraceScene`, only assembling again notices that a merged source moved; nothing
-checks between assemblies. Never refit a merged range: its corners are in world space.
+The source transforms are baked into the merged geometry. With `buildTraceScene`, only assembling again notices that a
+merged source moved; nothing checks between assemblies. Never refit a merged range: its corners are in world space.
 
 ## Measured
 
@@ -110,6 +110,13 @@ trees.update(firstFrame, { instanceSetChanged: true });
 - **A merged slot's record stays empty**: a bit per slot, which the gather checks before your
   `bvhGatherSourceInstance` answer counts, so a merged instance is never traced twice, even when its mesh has a tree.
   The slot stays in the top-level shape, so it can come back with no new shape.
+- **Changes to a merged slot**: name it in `update(encoder, { staticChanged: [slot] })` in the update after you moved,
+  hid, re-masked, re-materialed it or gave it another mesh in your table. It leaves its group as `addInstance`'s
+  merged instances do ([Merged instances that change](/scenes/runtime-changes#merged-instances-that-change)): rays
+  see it where it merged until the switch, and from then on as your table has it. Its record stays empty until then,
+  even once its mesh has a tree. Removed slots need no naming: the set change's snapshot says they went. A slot that
+  changes without being named is caught at the next set change's snapshot (reported once through `warn`); until then
+  rays see it where it merged. `staticChanged` takes no snapshot.
 - **Source slots below 2^31**: the top level's records name your slots as `2 * slot` and its own as `2 * slot + 1`.
 - Mesh handles you choose (`addMesh(geometry, { handle })`) win over a group's entry in the top level's mesh table:
   the group's entry moves to a free one, at the next update.

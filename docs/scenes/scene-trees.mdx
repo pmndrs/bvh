@@ -293,8 +293,9 @@ GPU (an engine's scene copy, which its shading reads anyway) can have the top le
   both `BVH_GATHER_FLAG_TRACED` bits and whose mesh has a tree. The pipeline's layout is explicit, so the bind groups
   you already use for that table fit.
 - **You say what changed.** `update(encoder, { instancesChanged, instanceSetChanged })`: moves, hides and other changes
-  refit the top level on the GPU; instances coming or going build a new shape. `addInstance`, `setTransform`,
-  `setInstance` and `removeInstance` throw.
+  refit the top level on the GPU; instances coming or going build a new shape; with merged static instances,
+  `staticChanged` names the merged slots that changed. `addInstance`, `setTransform`, `setInstance` and
+  `removeInstance` throw.
 - **The CPU sees your instances only through `snapshot()`**: when a top-level shape is built, and when its quality is
   checked (at most every 250 ms while instances move). Never per frame for moves. It can be called between frames: a
   build asked for while another one runs is sent when that one ends. If it throws, no shape is built; the failure is

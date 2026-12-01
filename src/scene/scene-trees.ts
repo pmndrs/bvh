@@ -42,8 +42,15 @@
  *   group's world-space mesh is built the same way as any mesh (GPU tree first,
  *   tinybvh's from a worker later: the merged Sponza takes 1.5 s, so it never
  *   runs on the main thread), unless the app gave the groups' trees
- *   ({@link SceneTrees.placeMergedTrees}: a movable scene file's). Merged
- *   instances never move: moving, hiding, re-masking or removing one throws.
+ *   ({@link SceneTrees.placeMergedTrees}: a movable scene file's). A merged
+ *   instance that moves, hides, changes, is reshaped or removed leaves its
+ *   group: the group's next version (its world-space geometry without it,
+ *   sliced bit for bit) is built as a new generation of its mesh, one version
+ *   at a time, and rays see the instance where it merged until the update
+ *   that places that version, which also traces the instance on its own (its
+ *   merged-away mesh's tree is in by then, and the top level's shape holds
+ *   its record): never twice, never missing. A group every member leaves
+ *   goes, in that update.
  * - **The app's own instance table** (`instanceSource`, pmndrs/bvh#10): the
  *   GPU top level's gather reads every instance from the app's GPU table
  *   through WGSL the app gives (`GpuTopLevelInstanceSource`), so a moved
@@ -162,9 +169,9 @@ import { meshGeometryHash } from '../serialize.ts';
 import { meshRefitPlacement, type TraceSceneMeshPlacement } from '../trace/scene-assembly.ts';
 import type { MeshRefitVertices } from '../gpu-mesh-refit.ts';
 import { DeformingTrees, type DeformingTreeCounts } from './deforming-trees.ts';
-import { MERGED_INSTANCE_INDEX, mergeStaticGeometry, writeMergedIndexedIdentity, writeMergedTriangleIdentity, type StaticMergeGroup } from '../trace/static-merge.ts';
+import { combineStaticGroups, MERGED_INSTANCE_INDEX, mergeStaticGeometry, writeMergedIndexedIdentity, writeMergedTriangleIdentity, type StaticMergeGroup } from '../trace/static-merge.ts';
 import type { TraceSceneInstance } from '../trace/scene-assembly.ts';
-import { buildTopLevel, IDENTITY_TRANSFORM, throwMergedTransformChange, type Mat4, type TraceInstance } from '../trace/top-level.ts';
+import { buildTopLevel, IDENTITY_TRANSFORM, type Mat4, type TraceInstance } from '../trace/top-level.ts';
 import {
     checkInstanceSnapshot,
     GpuTopLevel,
@@ -296,7 +303,8 @@ export interface SceneTreesOptions {
     /**
      * Move each mesh's geometry arrays into the worker instead of copying them
      * (the caller's arrays are empty afterwards). Default false. Merged groups'
-     * geometry is the scene's own and always moves.
+     * geometry is the scene's own: a welded copy (indexed scenes) moves, and
+     * the world-space arrays a later regroup slices are copied.
      */
     readonly transferGeometry?: boolean;
     /**
@@ -610,8 +618,14 @@ export interface SceneMeshStatus {
 
 /** One instance's merge state ({@link SceneTrees.instanceStatus}). */
 export interface SceneInstanceStatus {
-    /** The merged static group holding the instance, or null. */
+    /** The merged static group whose triangles rays see it through (or will, before the group's first tree), or null. */
     readonly mergedInto: number | null;
+    /**
+     * It leaves that group (`'changed'`: moved, hidden, re-masked,
+     * re-materialed or reshaped; `'removed'`): rays see it merged until the
+     * update that places the group's tree without it. Null while it stays.
+     */
+    readonly leaving: 'changed' | 'removed' | null;
 }
 
 /** Counts, for tools and stats. */
@@ -619,8 +633,12 @@ export interface SceneTreeCounts {
     readonly meshes: number;
     readonly instances: number;
     readonly mergedGroups: number;
-    /** Instances in merged groups (or waiting for their group's first tree). With an instance source, its slots. */
+    /** Instances in merged groups (or waiting for their group's first tree), leaving ones included. With an instance source, its slots. */
     readonly mergedInstances: number;
+    /** Merged instances that have left their groups (moved, changed or removed), counted at their group's switch. */
+    readonly unmerged: number;
+    /** Merged groups' trees placed after a group's first: new versions without the instances that left. */
+    readonly regroups: number;
     readonly onGpuTrees: number;
     readonly onTinybvhTrees: number;
     /** Meshes on a tree the app placed ({@link SceneTrees.placeTree}). */
@@ -674,6 +692,20 @@ export interface SceneTreesUpdateOptions {
      * Without a source, true throws: `addInstance` and `removeInstance` say it.
      */
     readonly instanceSetChanged?: boolean;
+    /**
+     * With `SceneTreesOptions.instanceSource` and merged static instances:
+     * the source slots marked static that moved, were hidden or shown,
+     * re-masked, re-materialed or given another mesh since the last update.
+     * Each one that is merged leaves its group: rays see it where it merged
+     * until the update that places its group's tree without it (and its own
+     * mesh's tree, if it had none), and from that update on as your table has
+     * it. Slots that aren't merged are ignored. Removed slots need no naming:
+     * the snapshot of the set change says they went. A merged slot that
+     * changes without being named here is seen at the next set change's
+     * snapshot (reported once through `warn`); until then rays keep seeing it
+     * where it merged. Without a source, a non-empty list throws.
+     */
+    readonly staticChanged?: ArrayLike<number>;
     /**
      * Timestamps around the GPU top level's gather-and-refit pass alone
      * (the host's own "top-level refit" timer), written only when the update
@@ -893,6 +925,8 @@ interface MergedGroup {
     readonly mask: number;
     /** The version rays see (its placed tree's), or null before the group's first tree is placed. */
     placed: GroupVersion | null;
+    /** Every member is leaving: the group goes, with no new version, once its leavers can be traced on their own. */
+    dissolving: boolean;
 }
 
 /** An instance merged into a group (or waiting for its group's first tree), by key: its instance handle, or a source slot. */
@@ -906,6 +940,12 @@ interface MergedMember {
     /** With an instance source: the snapshot's record flags and transform when it merged (a later snapshot that differs: it changed). */
     readonly flags: number;
     readonly objectToWorld: Float64Array | null;
+    /**
+     * It leaves its group at the group's next version: `'changed'` (moved,
+     * hidden, re-masked, re-materialed or reshaped: traced on its own from
+     * then on) or `'removed'` (gone); null while it stays.
+     */
+    leaving: 'changed' | 'removed' | null;
 }
 
 type ArrivedTree =
@@ -1183,6 +1223,12 @@ export class SceneTrees {
     private readonly members = new Map<number, MergedMember>();
     /** Instance source: the slots whose records the top level empties (merged), as `GpuTopLevel.setSourceSlotMerged` has them. */
     private readonly sourceEmptied = new Set<number>();
+    /** Groups with members leaving whose next version is still to start (one version builds at a time). */
+    private readonly regroupAsked = new Set<number>();
+    /** Merged instances that left their groups, and group trees placed after a group's first (`counts`). */
+    private unmerged = 0;
+    private regroups = 0;
+    private sourceChangeWarned = false;
     /** Instance source, merging: the snapshot taken in the update running now (one per update, shared with the top level's shape build). */
     private updateSnapshot: GpuTopLevelInstanceSnapshot | null = null;
     private inUpdate = false;
@@ -1694,24 +1740,20 @@ export class SceneTrees {
      * old base until the new tree is placed, so give the new vertices
      * elsewhere, or keep the old ones until `onTree` says it is in.
      *
-     * Throws a RangeError for a mesh merged away into a static group (only
-     * its merged instances used it, and the group's world-space geometry
-     * keeps the old shape: add instances of a mesh you will reshape with
-     * `static: false`), and for geometry `addMesh` would refuse. Reshaped
-     * before the first update, a mesh merges with its new geometry. The
-     * geometry is read at the next update, as `addMesh`'s is.
+     * A mesh merged away into a static group (only its merged instance used
+     * it) can be reshaped too: its merged instance leaves the group, as when
+     * it moves ({@link setTransform}), and rays see it merged, with its old
+     * geometry, until the update that places both the group's tree without it
+     * and the mesh's first tree of the new geometry. Reshaped before the
+     * first update, a mesh merges with its new geometry. Throws a RangeError
+     * for geometry `addMesh` would refuse. The geometry is read at the next
+     * update, as `addMesh`'s is.
      */
     replaceMesh(mesh: number, geometry: MeshGeometry, options: SceneMeshOptions = {}): void {
         this.checkLive();
         const state = this.meshes.get(mesh);
         const where = 'SceneTrees.replaceMesh';
         if (!state || state.group >= 0) throw new RangeError(`${where}: no mesh ${mesh}`);
-        if (state.mergedInto !== null) {
-            throw new RangeError(
-                `${where}: mesh ${mesh} was merged away into static group ${state.mergedInto} (its instances are baked into the group's world-space geometry); ` +
-                    'add the mesh again with addMesh for new geometry, and add instances of a mesh you will reshape with static: false',
-            );
-        }
         const triangleCount = countTriangles(geometry);
         checkTriangleFlags(geometry.triangleFlags, triangleCount, where);
         const materialCodes = triangleMaterialCodes(geometry.triangleMaterials, triangleCount, where);
@@ -1722,7 +1764,12 @@ export class SceneTrees {
         const vertices = this.appVerticesOf(geometry, options, deforming);
         const flags = deforming && this.deforming && (geometry.triangleFlags || geometry.triangleMaterials) ? packedTriangleFlags(geometry, triangleCount, where) : null;
 
-        // Checked: from here on nothing throws. The old version's builds are cancelled, or dropped by their generation when they come.
+        // Checked: from here on nothing throws. A merged-away mesh's instance leaves its group (its triangles there are the old geometry's).
+        if (state.mergedInto !== null) {
+            for (const member of [...this.members.values()]) if (member.mesh === mesh) this.leave(member, 'changed');
+            state.mergedInto = null;
+        }
+        // The old version's builds are cancelled, or dropped by their generation when they come.
         state.abort?.abort();
         this.retirePositions(state);
         const next = this.newMeshSlot(mesh, -1, geometry, triangleCount, deforming, materialCodes);
@@ -1763,21 +1810,22 @@ export class SceneTrees {
         }
     }
 
-    /** Adds an instance of a mesh. It becomes visible to rays once its mesh has a tree and (GPU top level) a shape holds it. */
+    /**
+     * Adds an instance of a mesh. It becomes visible to rays once its mesh has
+     * a tree and (GPU top level) a shape holds it. A mesh merged away into a
+     * static group (only its merged instance used it) gets a tree of its own
+     * again, built from the next update, for this instance; the merged one
+     * stays merged.
+     */
     addInstance(descriptor: SceneInstanceDescriptor): number {
         this.checkLive();
         this.checkOwnInstances('addInstance');
         const mesh = this.meshes.get(descriptor.mesh);
         if (!mesh || mesh.group >= 0) throw new RangeError(`SceneTrees.addInstance: no mesh ${descriptor.mesh}`);
-        if (mesh.mergedInto !== null) {
-            throw new RangeError(
-                `SceneTrees.addInstance: mesh ${descriptor.mesh} was merged away into static group ${mesh.mergedInto} (only merged instances used it, so its geometry was dropped at the first update); ` +
-                    'add the mesh again with addMesh for new instances. To keep a mesh for later instances, add its instances without static: true, or create the scene with mergeStaticInstances: false (merging is on by default)',
-            );
-        }
         const slot = this.instanceSlots.take();
         const mask = checkInstanceMask(descriptor.mask, descriptor.instanceIndex ?? slot);
         checkMaterial(descriptor.material);
+        this.unmergeAway(descriptor.mesh);
         this.instances.set(slot, {
             slot,
             mesh: descriptor.mesh,
@@ -1796,33 +1844,37 @@ export class SceneTrees {
         return slot;
     }
 
-    /** Moves an instance. Throws for a merged static instance. */
+    /**
+     * Moves an instance. A merged static instance leaves its group (see
+     * {@link SceneInstanceStatus.leaving}): rays see it where it merged until
+     * the update that places its group's tree without it, and from that
+     * update on as an ordinary instance, at its latest transform.
+     */
     setTransform(instance: number, objectToWorld: Mat4): void {
         const state = this.instanceState(instance, 'setTransform');
-        if (this.members.has(instance)) throwMergedTransformChange(state.instanceIndex, 'SceneTrees.setTransform');
+        const member = this.members.get(instance);
+        if (member) this.leave(member, 'changed');
         for (let k = 0; k < 16; k++) state.objectToWorld[k] = objectToWorld[k];
         this.dirtyInstances.add(instance);
         this.cpuTopLevelStale = true;
     }
 
-    /** Hides, shows, re-masks or re-materials an instance. A merged instance's visibility and mask can't change. */
+    /**
+     * Hides, shows, re-masks or re-materials an instance. A merged static
+     * instance whose state this changes leaves its group, as with
+     * {@link setTransform}.
+     */
     setInstance(instance: number, change: SceneInstanceChange): void {
         const state = this.instanceState(instance, 'setInstance');
         const mask = change.mask === undefined ? state.mask : checkInstanceMask(change.mask, state.instanceIndex);
         const visible = change.visible ?? state.visible;
         const contributesToGi = change.contributesToGi ?? state.contributesToGi;
-        const merged = this.members.get(instance)?.group ?? -1;
-        if (merged >= 0 && (mask !== state.mask || visible !== state.visible || contributesToGi !== state.contributesToGi)) {
-            throw new RangeError(
-                `SceneTrees.setInstance: instance ${state.instanceIndex} is merged into static group ${merged}; its visibility and mask are baked into the group and can't change. Add it with static: false to change them`,
-            );
-        }
-        if (change.material !== undefined) {
-            if (change.material !== null) checkMaterial(change.material);
-            // A merged instance's material travels in its group's triangles (flags bits 16-31), baked at the merge.
-            if (merged >= 0 && change.material !== state.material) throw new RangeError(`SceneTrees.setInstance: instance ${state.instanceIndex} is merged; its material can't change`);
-            state.material = change.material;
-        }
+        if (change.material !== undefined && change.material !== null) checkMaterial(change.material);
+        const material = change.material === undefined ? state.material : change.material;
+        // Its visibility, mask and material are baked into its group's triangles and record: a change takes it out.
+        const member = this.members.get(instance);
+        if (member && (mask !== state.mask || visible !== state.visible || contributesToGi !== state.contributesToGi || material !== state.material)) this.leave(member, 'changed');
+        state.material = material;
         state.mask = mask;
         state.visible = visible;
         state.contributesToGi = contributesToGi;
@@ -1830,13 +1882,15 @@ export class SceneTrees {
         this.cpuTopLevelStale = true;
     }
 
-    /** Removes an instance. Throws for a merged static instance. */
+    /**
+     * Removes an instance. A merged static instance leaves its group: rays
+     * see it where it merged until the update that places its group's tree
+     * without it, and its handle is free again from then on.
+     */
     removeInstance(instance: number): void {
         const state = this.instanceState(instance, 'removeInstance');
-        const merged = this.members.get(instance);
-        if (merged) {
-            throw new RangeError(`SceneTrees.removeInstance: instance ${state.instanceIndex} is merged into static group ${merged.group}; merged instances can't be removed. Add it with static: false to remove it later`);
-        }
+        const member = this.members.get(instance);
+        if (member) this.leave(member, 'removed');
         this.instances.delete(instance);
         const mesh = this.meshes.get(state.mesh);
         if (mesh) {
@@ -1896,6 +1950,8 @@ export class SceneTrees {
             instances: this.instances.size,
             mergedGroups: this.groups.size,
             mergedInstances: this.members.size,
+            unmerged: this.unmerged,
+            regroups: this.regroups,
             onGpuTrees,
             onTinybvhTrees,
             onAppTrees,
@@ -1924,15 +1980,16 @@ export class SceneTrees {
     }
 
     /**
-     * An instance's merge state: `mergedInto` is the static group it was
-     * merged into (then it can't move, change or be removed), or null. With
-     * an instance source, `instance` is a source slot (any slot: one the scene
-     * never merged is null).
+     * An instance's merge state: `mergedInto` is the static group rays see it
+     * through, or null; `leaving` says it leaves that group at the group's
+     * next tree. With an instance source, `instance` is a source slot (any
+     * slot: one the scene never merged is null).
      */
     instanceStatus(instance: number): SceneInstanceStatus {
         const member = this.members.get(instance);
-        if (!this.instanceSource && !this.instances.has(instance)) throw new RangeError(`SceneTrees.instanceStatus: no instance ${instance}`);
-        return { mergedInto: member ? member.group : null };
+        // A removed instance still in its group (leaving) is known until its group's switch.
+        if (!this.instanceSource && !this.instances.has(instance) && !member) throw new RangeError(`SceneTrees.instanceStatus: no instance ${instance}`);
+        return { mergedInto: member ? member.group : null, leaving: member?.leaving ?? null };
     }
 
     /** The merged groups' numbers ({@link groupStatus}, `SceneTreeEvent.group`), oldest first. */
@@ -2022,7 +2079,7 @@ export class SceneTrees {
      * extra: its next update starts the builds.
      */
     async whenBuilt(): Promise<void> {
-        if (this.meshesWaitingForFirstTree() > 0 || this.newMeshes.length > 0) await new Promise<void>((resolve) => this.builtWaiters.push(resolve));
+        if (this.meshesWaitingForFirstTree() > 0 || this.newMeshes.length > 0 || this.regroupsToStart()) await new Promise<void>((resolve) => this.builtWaiters.push(resolve));
         await this.gpuTopLevel?.whenIdle();
     }
 
@@ -2242,6 +2299,9 @@ export class SceneTrees {
         if (!this.instanceSource && (options.instancesChanged || options.instanceSetChanged)) {
             throw new RangeError('SceneTrees.update: instancesChanged and instanceSetChanged are for a scene with an instanceSource; this one learns of changes from addInstance, setTransform, setInstance and removeInstance');
         }
+        if (options.staticChanged && options.staticChanged.length > 0 && !this.instanceSource) {
+            throw new RangeError('SceneTrees.update: staticChanged is for a scene with an instanceSource; this one learns of changes to merged instances from setTransform, setInstance and removeInstance');
+        }
         // Kept until the top level takes them, so an update that throws before it loses no change.
         if (options.instancesChanged) this.sourceChanges.moved = true;
         if (options.instanceSetChanged) this.sourceChanges.setChanged = true;
@@ -2293,9 +2353,15 @@ export class SceneTrees {
         for (const outputs of this.outputsToRelease) this.releaseOutputs(outputs);
         this.outputsToRelease = [];
 
-        if (this.updates === 1 && this.mergeStatic) {
-            this.firstGroups = this.planMerges();
-            this.placeMergedTreesNow();
+        if (this.mergeStatic) {
+            // A source's merged slots that changed or went leave their groups (before the merge, so its snapshot is shared).
+            if (this.instanceSource) this.followSource(options.staticChanged, this.sourceChanges.setChanged);
+            if (this.updates === 1) {
+                this.firstGroups = this.planMerges();
+                this.placeMergedTreesNow();
+            }
+            // Groups with members leaving start their next version (built from this update on, as new geometry is).
+            this.startRegroups();
         }
         // A failure from here on is thrown at the end, after the rest of the update has run on the trees that are placed:
         // moves, poses, a removed mesh and the top level must not wait for a tree that can't be placed. The first one wins.
@@ -2323,6 +2389,8 @@ export class SceneTrees {
                 failure ??= error;
             }
         }
+        // Groups every member left go, in an update where those members can be traced on their own (after the placements above).
+        this.dissolveGroups();
         // An update that started no build (every tree the app's) has nothing to report later: a whenBuilt waiting since
         // before it resolves here.
         this.notifyWaiters();
@@ -2509,7 +2577,7 @@ export class SceneTrees {
             const id = this.nextGroup++;
             const key = groupKey(id);
             const keys = merge.sources.map((source) => inputs[source.inputIndex].key);
-            const group: MergedGroup = { id, tableSlot: this.meshSlots.take(), instanceSlot: this.instanceSlots.take(), mask: merge.mask, placed: null };
+            const group: MergedGroup = { id, tableSlot: this.meshSlots.take(), instanceSlot: this.instanceSlots.take(), mask: merge.mask, placed: null, dissolving: false };
             this.groups.set(id, group);
             this.groupRecords.set(group.instanceSlot, id);
             const state = this.newMeshSlot(key, id, merge.geometry, merge.sourceInstances.length);
@@ -2519,7 +2587,7 @@ export class SceneTrees {
             this.newMeshes.push(key);
             merge.sources.forEach((source, index) => {
                 const input = inputs[source.inputIndex];
-                this.members.set(keys[index], { key: keys[index], mesh: meshSlots[source.meshIndex].slot, instanceIndex: source.instanceIndex, group: id, flags: input.flags, objectToWorld: input.objectToWorld });
+                this.members.set(keys[index], { key: keys[index], mesh: meshSlots[source.meshIndex].slot, instanceIndex: source.instanceIndex, group: id, flags: input.flags, objectToWorld: input.objectToWorld, leaving: null });
                 if (this.instanceSource) this.setSourceEmptied(keys[index], true);
                 else this.dirtyInstances.add(keys[index]);
             });
@@ -2531,13 +2599,223 @@ export class SceneTrees {
             const mesh = meshSlots[index];
             const at = plan.groups.findIndex((candidate) => candidate.sources.some((source) => source.meshIndex === index));
             if (at < 0) return;
+            // Its geometry stays: should its instance leave the group, the mesh gets a tree of its own from it.
             mesh.mergedInto = made[at];
-            mesh.geometry = null;
             this.newMeshes = this.newMeshes.filter((slot) => slot !== mesh.slot);
             // A tree the app placed for it has nothing left to serve.
             this.arrived = this.arrived.filter((tree) => tree.slot !== mesh.slot);
         });
         return made;
+    }
+
+    /**
+     * A merged instance leaves its group (moved, changed, reshaped or
+     * removed). Its triangles stay in the group's placed tree, so rays see it
+     * where it merged, until the update that places the group's next version
+     * (without it): then it is traced on its own, in the same update
+     * ({@link groupPlaced}). That version starts at the next update, or once
+     * the version building now is placed (one at a time, so a stream of
+     * changes never keeps a group from settling). A changed instance's mesh,
+     * if merged away, gets a tree of its own; without an instance source its
+     * record goes into the top level now, emptied, so a shape holds it by
+     * then.
+     */
+    private leave(member: MergedMember, reason: 'changed' | 'removed'): void {
+        if (member.leaving === 'removed' || member.leaving === reason) return;
+        member.leaving = reason;
+        if (reason === 'changed') this.unmergeAway(member.mesh);
+        if (!this.instanceSource) this.dirtyInstances.add(member.key);
+        this.regroupAsked.add(member.group);
+        this.cpuTopLevelStale = true;
+    }
+
+    /** A mesh merged away (only a merged instance used it) is needed again: its builds start at the next update, from the geometry it kept. */
+    private unmergeAway(mesh: number): void {
+        const state = this.meshes.get(mesh);
+        if (!state || state.mergedInto === null) return;
+        state.mergedInto = null;
+        if (!this.newMeshes.includes(mesh)) this.newMeshes.push(mesh);
+    }
+
+    /** The members whose triangles a group's mesh holds (or will, for a group not placed yet). */
+    private membersOf(group: number): MergedMember[] {
+        const members: MergedMember[] = [];
+        for (const member of this.members.values()) if (member.group === group) members.push(member);
+        return members;
+    }
+
+    /**
+     * Starts the next version of each group with members leaving whose current
+     * version is placed: the kept sources' world-space geometry, sliced bit
+     * for bit from the current version (`combineStaticGroups`), built as a
+     * new generation of the group's mesh, as `replaceMesh` builds new geometry.
+     * A group every member leaves gets no version: it goes ({@link dissolveGroups}).
+     */
+    private startRegroups(): void {
+        for (const id of [...this.regroupAsked]) {
+            const group = this.groups.get(id);
+            const state = group && this.meshes.get(groupKey(id));
+            if (!group || !state) {
+                this.regroupAsked.delete(id);
+                continue;
+            }
+            // The version building (or waiting to be placed) goes first.
+            if (!this.hasCurrentTree(state)) continue;
+            this.regroupAsked.delete(id);
+            const version = state.merge!;
+            const stays = version.keys.map((key) => !this.members.get(key)?.leaving);
+            if (stays.every(Boolean)) continue;
+            if (!stays.some(Boolean)) {
+                group.dissolving = true;
+                continue;
+            }
+            const kept = new Set(version.merge.sources.filter((_, index) => stays[index]));
+            const merge = combineStaticGroups([{ group: version.merge, keep: (source) => kept.has(source) }])!;
+            this.newGroupVersion(group, state, { merge, keys: version.keys.filter((_, index) => stays[index]) });
+        }
+    }
+
+    /** A group's next version: a new generation of its mesh, whose builds start at this update (or the next). */
+    private newGroupVersion(group: MergedGroup, state: MeshSlot, version: GroupVersion): void {
+        state.abort?.abort();
+        this.retirePositions(state);
+        const next = this.newMeshSlot(state.slot, group.id, version.merge.geometry, version.merge.sourceInstances.length);
+        next.generation = state.generation + 1;
+        next.merge = version;
+        this.meshes.set(state.slot, next);
+        // Shapes built meanwhile take the union of the traced tree's box and the new version's, as replaceMesh's do.
+        const traced = this.placed.get(state.slot)?.bounds;
+        this.gpuTopLevel?.setMeshBounds(group.tableSlot, traced ? Array.from({ length: 6 }, (_, k) => (k < 3 ? Math.min(traced[k], next.bounds[k]) : Math.max(traced[k], next.bounds[k]))) : next.bounds);
+        if (!this.newMeshes.includes(state.slot)) this.newMeshes.push(state.slot);
+        this.reconcileReserve();
+    }
+
+    /**
+     * Whether a group's arrived tree waits rather than being placed now: a
+     * new version is placed only in an update where every member it leaves
+     * out can be traced on its own (its mesh has a tree, gets one in this
+     * update, or has none coming; and the top level's shape holds its record),
+     * so no member is ever traced twice, or not at all, across the switch.
+     * A refinement of the version in place never waits.
+     */
+    private groupTreeWaits(state: MeshSlot, placedNow: ReadonlySet<number>): boolean {
+        if (this.placed.get(state.slot)?.generation === state.generation) return false;
+        const keys = new Set(state.merge!.keys);
+        for (const member of this.membersOf(state.group)) {
+            if (!keys.has(member.key) && !this.leaverReady(member, placedNow)) return true;
+        }
+        return false;
+    }
+
+    /** A leaving member can be traced on its own from this update: see {@link groupTreeWaits}. */
+    private leaverReady(member: MergedMember, placedNow: ReadonlySet<number>): boolean {
+        if (member.leaving === 'removed') return true;
+        const mesh = this.meshes.get(member.mesh);
+        if (mesh && !this.hasCurrentTree(mesh) && !placedNow.has(mesh.slot) && this.treeComing(mesh)) return false;
+        if (!this.gpuTopLevel) return true;
+        return this.gpuTopLevel.inShape(member.key, this.instanceSource ? 'source' : 'own');
+    }
+
+    /** A tree of the mesh's current geometry is still to come: builds to start or running, or one arrived and waiting. */
+    private treeComing(state: MeshSlot): boolean {
+        if (this.newMeshes.includes(state.slot) || state.gpu === 'building' || state.tinybvh === 'building') return true;
+        return this.arrived.some((tree) => tree.slot === state.slot && tree.generation === state.generation);
+    }
+
+    /** A member's leave is done: it is traced on its own (or gone) from this update. */
+    private finishLeave(member: MergedMember): void {
+        this.members.delete(member.key);
+        this.unmerged++;
+        if (this.instanceSource) this.setSourceEmptied(member.key, false);
+        else this.dirtyInstances.add(member.key);
+        // A merged-away mesh only it used builds as any mesh does (or goes with removeMesh).
+        if (member.leaving === 'removed') this.unmergeAway(member.mesh);
+        this.cpuTopLevelStale = true;
+    }
+
+    /**
+     * Removes each group every member left, in the first update where they
+     * can all be traced on their own: its tree and record go, and they come
+     * back as ordinary instances, in that update.
+     */
+    private dissolveGroups(): void {
+        for (const group of [...this.groups.values()]) {
+            if (!group.dissolving) continue;
+            const members = this.membersOf(group.id);
+            if (!members.every((member) => this.leaverReady(member, new Set()))) continue;
+            for (const member of members) this.finishLeave(member);
+            this.removeGroup(group);
+        }
+    }
+
+    /** A group's mesh, record and table slot go (its ranges are freed at the next update, as a removed mesh's are). */
+    private removeGroup(group: MergedGroup): void {
+        const key = groupKey(group.id);
+        const state = this.meshes.get(key)!;
+        state.abort?.abort();
+        const tree = this.placed.get(key);
+        if (tree) {
+            this.releaseAtUpdate.push(tree);
+            this.forgetTree(key);
+        }
+        if (state.vertices && this.positions) this.releasePositionsAtUpdate.push(state.vertices);
+        for (const range of this.olderPositions.get(key) ?? []) this.releasePositionsAtUpdate.push(range);
+        this.olderPositions.delete(key);
+        this.meshes.delete(key);
+        this.newMeshes = this.newMeshes.filter((slot) => slot !== key);
+        this.retiredGenerations.set(key, state.generation);
+        this.gpuTopLevel?.setMeshBounds(group.tableSlot, EMPTY_MESH_BOUNDS);
+        this.meshSlots.give(group.tableSlot);
+        this.groups.delete(group.id);
+        this.groupRecords.delete(group.instanceSlot);
+        this.dirtyInstances.add(group.instanceSlot);
+        this.regroupAsked.delete(group.id);
+        this.cpuTopLevelStale = true;
+        this.reconcileReserve();
+        this.notifyWaiters();
+    }
+
+    /**
+     * An instance source's changes to merged slots: the slots the update
+     * names (`staticChanged`) leave their groups; with a set change, the
+     * snapshot says which merged slots are gone (removed) or no longer as they
+     * merged (changed: reported once through `warn`, since `staticChanged`
+     * should have named them), and which merged-away meshes other slots now
+     * use (they get trees of their own).
+     */
+    private followSource(staticChanged: ArrayLike<number> | undefined, setChanged: boolean): void {
+        for (let index = 0; index < (staticChanged?.length ?? 0); index++) {
+            const member = this.members.get(staticChanged![index]);
+            if (member) this.leave(member, 'changed');
+        }
+        if (!setChanged || this.members.size === 0) return;
+        const snapshot = this.mergeSnapshot();
+        if (!snapshot) return;
+        const at = new Map<number, number>();
+        snapshot.slots.forEach((slot, index) => at.set(slot, index));
+        for (const member of [...this.members.values()]) {
+            const index = at.get(member.key);
+            if (index === undefined) {
+                this.leave(member, 'removed');
+                continue;
+            }
+            if (member.leaving) continue;
+            const same =
+                snapshot.meshSlots[index] === member.mesh &&
+                snapshot.instanceIndices[index] === member.instanceIndex &&
+                snapshot.flags[index] === member.flags &&
+                (snapshot.static?.[index] ?? 0) !== 0 &&
+                member.objectToWorld!.every((value, k) => snapshot.objectToWorld[index * 16 + k] === value);
+            if (same) continue;
+            if (!this.sourceChangeWarned) {
+                this.sourceChangeWarned = true;
+                this.warn(`@pmndrs/bvh: SceneTrees: source slot ${member.key} was merged and changed without staticChanged naming it; it leaves its group, and rays saw it where it merged until now`);
+            }
+            this.leave(member, 'changed');
+        }
+        for (let index = 0; index < snapshot.slots.length; index++) {
+            if (!this.members.has(snapshot.slots[index])) this.unmergeAway(snapshot.meshSlots[index]);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2848,7 +3126,9 @@ export class SceneTrees {
         // A capped GPU build that hasn't uploaded this mesh yet still reads its arrays: copy them into the worker instead.
         // Deleted first, whatever the rest says: an entry left behind would outlive the build.
         const readsLater = this.gpuReadsGeometryLater.delete(state.slot);
-        const transferInput = (state.group >= 0 || this.transferGeometry) && !readsLater;
+        // A merged group's geometry moves unless it is its version's own arrays, which a later regroup slices (an indexed group's welded copy is not).
+        const groupArrays = state.merge !== null && geometry.positions === state.merge.merge.geometry.positions;
+        const transferInput = ((state.group >= 0 && !groupArrays) || this.transferGeometry) && !readsLater && !groupArrays;
         const finished = (bvh: MeshBvh | null): void => {
             this.pendingTinybvh--;
             const current = this.disposed ? undefined : this.currentState(state.slot, generation);
@@ -2972,8 +3252,22 @@ export class SceneTrees {
         return false;
     }
 
+    /**
+     * A group's next version starts at the next update (members leave, and its
+     * current version is placed): it counts as waiting, as a mesh added since
+     * the last update does. One behind a version still building doesn't: that
+     * version counts, and the update that places it asks for the next.
+     */
+    private regroupsToStart(): boolean {
+        for (const id of this.regroupAsked) {
+            const state = this.meshes.get(groupKey(id));
+            if (state && this.hasCurrentTree(state)) return true;
+        }
+        return false;
+    }
+
     private notifyWaiters(): void {
-        if (this.builtWaiters.length > 0 && this.newMeshes.length === 0 && this.meshesWaitingForFirstTree() === 0) for (const resolve of this.builtWaiters.splice(0)) resolve();
+        if (this.builtWaiters.length > 0 && this.newMeshes.length === 0 && !this.regroupsToStart() && this.meshesWaitingForFirstTree() === 0) for (const resolve of this.builtWaiters.splice(0)) resolve();
         if (this.pendingTinybvh === 0 && this.newMeshes.length === 0) for (const resolve of this.refinedWaiters.splice(0)) resolve();
     }
 
@@ -3034,6 +3328,17 @@ export class SceneTrees {
                     this.outputsToRelease.push(tree.built.outputs);
                 }
             }
+        }
+        // A merged group's new version waits for the update where the members it leaves out can be traced on their own.
+        const placedNow = new Set(taken.map((tree) => tree.slot));
+        const gated = new Set<number>();
+        for (const tree of taken) {
+            const state = this.meshes.get(tree.slot);
+            if (state?.merge && this.groupTreeWaits(state, placedNow)) gated.add(tree.slot);
+        }
+        if (gated.size > 0) {
+            for (const tree of taken) if (gated.has(tree.slot)) waiting.push(tree);
+            taken.splice(0, taken.length, ...taken.filter((tree) => !gated.has(tree.slot)));
         }
         // A mesh whose first tree is tinybvh's, with the GPU tree still building: say why.
         for (const tree of taken) {
@@ -3817,9 +4122,23 @@ export class SceneTrees {
     // Top level
     // -----------------------------------------------------------------------
 
-    /** A merged group's tree was placed: rays see its members through that version from this update on. */
+    /**
+     * A merged group's tree was placed: rays see its members through that
+     * version from this update on. A new version's switch: the members it
+     * leaves out are traced on their own from this update too (their records
+     * go in, or their slots' bits clear, before this update's refit), and
+     * leaves asked for while it built go into the next version.
+     */
     private groupPlaced(state: MeshSlot): void {
-        this.groups.get(state.group)!.placed = state.merge;
+        const group = this.groups.get(state.group)!;
+        const version = state.merge!;
+        // A refinement of the version in place (the swap to tinybvh's tree) changes nothing here.
+        if (group.placed === version) return;
+        const keys = new Set(version.keys);
+        for (const member of this.membersOf(group.id)) if (!keys.has(member.key)) this.finishLeave(member);
+        if (group.placed) this.regroups++;
+        group.placed = version;
+        if (version.keys.some((key) => this.members.get(key)?.leaving)) this.regroupAsked.add(group.id);
     }
 
     /** The top-level instance of an instance slot (or a merged group's record), or null when it isn't in the top level. */
@@ -3827,12 +4146,15 @@ export class SceneTrees {
         const group = this.groupRecords.get(slot);
         if (group !== undefined) return this.groupRecord(this.groups.get(group)!);
         const instance = this.instances.get(slot);
-        if (!instance || this.members.has(slot)) return null;
+        if (!instance) return null;
+        const member = this.members.get(slot);
+        // A merged instance is its group's; one that leaves has its record in the top level, emptied, until its group's switch.
+        if (member && member.leaving !== 'changed') return null;
         return {
             meshSlot: instance.mesh,
             instanceIndex: instance.instanceIndex,
             objectToWorld: instance.objectToWorld,
-            visible: instance.visible,
+            visible: member ? false : instance.visible,
             contributesToGi: instance.contributesToGi,
             mask: instance.mask,
             material: instance.material ?? undefined,

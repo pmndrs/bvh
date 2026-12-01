@@ -35,10 +35,40 @@ Without `subgroups`, the top level is the CPU one, rebuilt on the calling thread
 An app that keeps its instances in a GPU table of its own can let the top level read it instead: moves then cost no
 CPU work here, and each update says what changed ([Your own instance table](/scenes/scene-trees#your-own-instance-table)).
 
-## Merged instances can't change
+## Merged instances that change
 
-An instance merged by `mergeStaticInstances` is baked into a world-space mesh. Moving, hiding, re-masking or removing
-it throws. Leave instances that may change out of the merge (`static: false`). See [Merged static instances](/scenes/merged-static).
+An instance merged by `mergeStaticInstances` is baked into a world-space group mesh. Moving it, hiding it, re-masking
+or re-materialing it, reshaping its mesh (`replaceMesh`) or removing it takes it out of its group (before 2026-12 these
+calls threw):
+
+{/* snippet: merged-leave */}
+```ts
+// A merged (static) instance that moves leaves its group: no throw.
+trees.setTransform(statue, moved);
+console.log(trees.instanceStatus(statue)); // { mergedInto: 0, leaving: 'changed' }
+// Rays see it where it merged until the update that places its group's tree without it;
+// from that update on it is an ordinary instance, where it moved.
+```
+
+- **Which frame.** Its group's next version (its world-space triangles without the instance, copied bit for bit) is
+  built from the next update, as new geometry is: GPU first, tinybvh as the fallback. If the instance's mesh was merged
+  away (only it used it), the mesh gets a tree of its own too, from the geometry it kept. Rays see the instance where
+  it merged, through the group's placed tree, until **the first update in which the group's new tree is placed, the
+  mesh has its own tree (or none is coming), and the top level's shape holds the instance's record** (its record goes
+  into the top level at once, empty). That update places the group's tree and traces the instance on its own, as it
+  is now: it is never seen twice, nor missing, across the switch. Nothing waits on the frame: until then the update
+  just leaves the group's tree as it is.
+- **One version at a time.** Instances that leave while a group's next version builds go into the version after it,
+  started at the update that places this one. A stream of changes never keeps a group from settling.
+- **A group every member leaves** gets no new tree: it goes in the first update where its members can be traced on
+  their own.
+- **Removed** instances are seen where they merged until that switch too; their handle is free again from then on.
+- **The cost**: one rebuild of the group, CPU (a copy of the group's world-space geometry without the instance) and a
+  GPU build of that size. A group as big as Sponza's whole static scene (5.7 million triangles) is rebuilt whole for
+  one leaving instance; merge only what never changes. `counts.unmerged` and `counts.regroups` count them.
+
+A merged-away mesh that gets a new instance (`addInstance`) gets a tree of its own again; the merged instance stays
+merged. See [Merged static instances](/scenes/merged-static).
 
 ## New geometry for a mesh
 
@@ -73,9 +103,10 @@ trees.replaceMesh(cabinet, openCabinet);
   tree, whose refit takes its shape when it is placed. A drift rebuild of the old geometry still running is dropped.
 - **Indexed scenes** keep the old geometry's positions until the new tree is placed. With `positionsBuffer`, give
   `vertexBase` as in `addMesh`, and keep the old vertices where they are until `onTree` reports the new tree.
-- **Merged static instances.** A mesh merged away into a static group refuses new geometry: its instances are baked into
-  the group. Add instances of a mesh you will reshape with `static: false`. Before the first update, a reshaped mesh
-  merges with its new geometry.
+- **Merged static instances.** A mesh merged away into a static group takes new geometry too: its instance leaves the
+  group ([above](#merged-instances-that-change)), and is seen with its old shape, merged, until the update that places
+  both the group's tree without it and the mesh's first tree of the new geometry. Before the first update, a reshaped
+  mesh merges with its new geometry.
 
 ## Bind groups
 

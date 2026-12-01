@@ -20,8 +20,9 @@
  *   removed and added again). It is cheap for a scene that didn't change, but
  *   it walks every object: call it when the scene's contents change, not every frame.
  * - **Static instances** (`static` option) never get a `setTransform` or
- *   `setInstance` from the sync; with `mergeStaticInstances` SceneTrees would
- *   throw for them. Their state at the first sync is what rays see.
+ *   `setInstance` from the sync (with `mergeStaticInstances`, one would take
+ *   the instance out of its merged group and rebuild the group). Their state
+ *   at the first sync is what rays see.
  * - **Merged static content can't change.** Once `SceneTrees.update` merged
  *   an object's static instances (`mergeStaticInstances`), removing the
  *   object or changing its geometry, draw range, groups or materials is
@@ -552,7 +553,7 @@ export class SceneTreesObject3DSync {
 
     /**
      * Removes every instance and mesh the sync added from the SceneTrees,
-     * except merged static instances (SceneTrees can't remove them) and their meshes.
+     * except merged static instances (the sync leaves merged content as it is) and their meshes.
      */
     dispose(): void {
         if (this.disposed) return;

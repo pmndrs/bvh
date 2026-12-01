@@ -147,14 +147,20 @@ describe('SceneTrees with a movable scene file (placeMovableScene)', () => {
             expect([0, 1, 2].map((instance) => scene.instanceStatus(placed.instances[instance]).mergedInto)).toEqual([0, 0, 0]);
             expectSameHits(scene, assembleMovableScene(loaded));
 
-            // The props move; the merged level can't.
+            // The props move; the merged level stays.
             const moved = loaded.instances.map((instance) => (instance.static ? instance : { ...instance, objectToWorld: randomAffine(inputs.random, { extent: 2 }) }));
             moved.forEach((instance, index) => !instance.static && scene.setTransform(placed.instances[index], instance.objectToWorld));
-            expect(() => scene.setTransform(placed.instances[0], moved[3].objectToWorld)).toThrow(/merged/);
             frame();
             const freshScene = await buildTraceScene(inputs.geometries, moved, { build: build(variant), triangleLeaves: variant.triangleLeaves, nodeFormat: variant.nodeFormat });
             expectSameHits(scene, freshScene);
             expect(builds).toEqual([]);
+            // A merged instance that moves leaves its group (before 2026-12, a throw): rays see it where it merged, in the
+            // file's group tree, until the update that places the group's tree without it.
+            scene.setTransform(placed.instances[0], moved[3].objectToWorld);
+            expect(scene.instanceStatus(placed.instances[0])).toEqual({ mergedInto: 0, leaving: 'changed' });
+            frame();
+            expect(scene.groupStatus(0).builtBy).toBe('app');
+            expectSameHits(scene, freshScene);
             scene.dispose();
         });
     }

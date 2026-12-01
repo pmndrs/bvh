@@ -184,6 +184,16 @@ export async function mergedStatic(device: GPUDevice, room: readonly MeshGeometr
     return trees;
 }
 
+export function mergedLeave(trees: SceneTrees, statue: number, moved: Float32Array): void {
+    // #region merged-leave
+    // A merged (static) instance that moves leaves its group: no throw.
+    trees.setTransform(statue, moved);
+    console.log(trees.instanceStatus(statue)); // { mergedInto: 0, leaving: 'changed' }
+    // Rays see it where it merged until the update that places its group's tree without it;
+    // from that update on it is an ordinary instance, where it moved.
+    // #endregion
+}
+
 export async function mergedSource(device: GPUDevice, source: GpuTopLevelInstanceSource, firstFrame: GPUCommandEncoder): Promise<SceneTrees> {
     // #region merged-source
     // Your snapshot marks the slots that never move: snapshot().static[i] = 1 (the other arrays as before).

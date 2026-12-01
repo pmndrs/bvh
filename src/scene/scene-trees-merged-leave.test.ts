@@ -1,0 +1,467 @@
+/**
+ * Merged static instances leaving their groups (moved, hidden, re-masked,
+ * re-materialed, reshaped or removed) instead of throwing. Rays must see a
+ * leaving instance where it merged, through its group's placed tree, until
+ * one update switches: that update places the group's tree without it (and,
+ * if its mesh was merged away, the mesh's own tree is in by then), and traces
+ * the instance on its own, as it is now. Never twice, never missing.
+ *
+ * Node and the fake GPU: tinybvh trees only, from a pool whose builds the
+ * tests hold, so they choose which tree arrives first. The CPU top level is
+ * rebuilt whole at each change, so its walk checks the frames; the GPU top
+ * level's gather runs as its CPU stand-in (no refit), so its records are
+ * checked word by word instead (the GPU pages walk it).
+ */
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createFakeGpu, type FakeBuffer, type FakeGpu } from '../../tests/support/fake-gpu.ts';
+import { HOST_INSTANCE_SOURCE_STAND_IN, HostInstanceTable } from '../../tests/support/host-instance-table.ts';
+import { SCENE_KERNELS } from '../../tests/support/scene-stand-ins.ts';
+import { gatherMergedRecordsStandIn, gatherStandIn } from '../../tests/support/top-level-gather.ts';
+import { INSTANCE_FLAG, INSTANCE_RECORD_WORDS, INSTANCE_WORD, TOP_HEADER_WORD, TOP_LEVEL_HEADER_WORDS, type NodeFormat, type TriangleLeaves } from '../gpu-layout.ts';
+import { createCpuTracer, type CpuHit } from '../trace/cpu-traversal.ts';
+import { buildMeshBvhAsync } from '../trace/mesh-bvh-build.ts';
+import type { MeshBvh, MeshBvhBuildOptions, MeshGeometry } from '../trace/mesh-bvh.ts';
+import { createRandom, randomAffine, randomRays, randomTriangleSoup, tessellatedQuad } from '../trace/oracle-fixtures.ts';
+import type { TraceRay } from '../trace/rays.ts';
+import { assembleTraceScene, type TraceSceneData } from '../trace/scene-assembly.ts';
+import { MERGED_INSTANCE_INDEX } from '../trace/static-merge.ts';
+import { buildTopLevel, type Mat4, type TopLevelBvh } from '../trace/top-level.ts';
+import type { GpuTopLevel } from '../trace/top-level-gpu.ts';
+import { createBvhWorkerPool, type BvhBuildRequest, type BvhWorkerPool } from '../worker/pool.ts';
+import { SceneTrees, type SceneTreesOptions, type SceneTreesUpdateOptions } from './scene-trees.ts';
+
+afterEach(() => {
+    vi.restoreAllMocks();
+});
+
+const GEOMETRIES: readonly MeshGeometry[] = (() => {
+    const random = createRandom(61);
+    return [tessellatedQuad(4, 1), randomTriangleSoup(random, 50, 1, 0.3), tessellatedQuad(3, 0.7), randomTriangleSoup(random, 40, 0.8, 0.25), tessellatedQuad(5, 0.9)];
+})();
+const TREES = Promise.all(GEOMETRIES.map((geometry) => buildMeshBvhAsync(geometry)));
+
+/**
+ * tinybvh on this thread, with builds the test holds: a build whose geometry
+ * `holds` accepts answers only once {@link release} lets it.
+ */
+class HeldPool implements BvhWorkerPool {
+    private readonly inner = createBvhWorkerPool({ worker: 'never' });
+    holds: (geometry: MeshGeometry) => boolean = () => false;
+    private readonly held: { readonly geometry: MeshGeometry; readonly release: () => void }[] = [];
+    get usesWorkers(): boolean {
+        return false;
+    }
+    get inlineReason(): string | null {
+        return this.inner.inlineReason;
+    }
+    get size(): number {
+        return 1;
+    }
+    get stats() {
+        return this.inner.stats;
+    }
+    get waiting(): number {
+        return this.held.length;
+    }
+    build(geometry: MeshGeometry, options?: MeshBvhBuildOptions, request?: BvhBuildRequest): Promise<MeshBvh> {
+        const result = this.inner.build(geometry, options, { ...request, transferInput: false });
+        if (!this.holds(geometry)) return result;
+        return new Promise<void>((release) => this.held.push({ geometry, release })).then(() => result);
+    }
+    release(): void {
+        this.holds = () => false;
+        for (const build of this.held.splice(0)) build.release();
+    }
+    dispose(): void {
+        this.inner.dispose();
+    }
+}
+
+/** Lets builds on this thread (later turns) answer. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+interface SceneInstance {
+    readonly meshSlot: number;
+    readonly instanceIndex: number;
+    readonly objectToWorld: Mat4;
+    readonly visible?: boolean;
+    readonly mask?: number;
+    readonly material?: number;
+}
+
+/** Meshes 0-3 have one static instance each (they merge into one group); mesh 4 a dynamic one. */
+function startingInstances(): SceneInstance[] {
+    const random = createRandom(9);
+    return GEOMETRIES.map((_, mesh) => ({ meshSlot: mesh, instanceIndex: 400 + mesh, objectToWorld: randomAffine(random, { extent: 4, mirror: mesh === 1 }), material: mesh === 2 ? 5 : undefined }));
+}
+
+function readScene(scene: SceneTrees): TraceSceneData {
+    const { nodes, triangles, topLevel, positions } = scene.buffers;
+    const bytes = (buffer: GPUBuffer) => (buffer as unknown as FakeBuffer).bytes.slice().buffer;
+    const top = bytes(topLevel);
+    const header = new Uint32Array(top, 0, 4);
+    return {
+        nodes: bytes(nodes),
+        nodeFormat: scene.nodeFormat,
+        triangles: bytes(triangles),
+        triangleLeaves: scene.triangleLeaves,
+        positions: positions ? bytes(positions) : new ArrayBuffer(0),
+        positionLayout: scene.positionLayout,
+        topLevel: { buffer: top, instanceCount: header[TOP_HEADER_WORD.instanceCount], nodeCount: header[TOP_HEADER_WORD.nodeCount] } as TopLevelBvh,
+    } as TraceSceneData;
+}
+
+const key = (hit: CpuHit | null) => (hit ? `${hit.instanceIndex}/${hit.triangleIndex}/${hit.frontFace}/${hit.material}` : '-');
+const RAYS = randomRays(createRandom(4), 1500, [-6, -6, -6, 6, 6, 6], 1);
+
+/**
+ * Rays whose closest hit (instance, triangle, side, material; t to rounding,
+ * near-ties excepted) or any-hit differ from the scene assembled on the CPU
+ * with these instances, every one instanced. An instance seen twice (merged
+ * and on its own) or not at all shows up here.
+ */
+async function disagreements(scene: SceneTrees, instances: readonly SceneInstance[], rays: readonly TraceRay[] = RAYS): Promise<string[]> {
+    const reference = assembleTraceScene(
+        await TREES,
+        instances.map((instance) => ({ ...instance, meshIndex: instance.meshSlot })),
+        {},
+        { nodeFormat: 'f32' },
+    );
+    const a = createCpuTracer(readScene(scene));
+    const b = createCpuTracer(reference);
+    const problems: string[] = [];
+    rays.forEach((ray, index) => {
+        const x = a.closest(ray);
+        const y = b.closest(ray);
+        const same = key(x) === key(y) && (x === null || Math.abs(x.t - y!.t) <= 1e-4 * Math.max(1, y!.t));
+        const tie = x !== null && y !== null && Math.abs(x.t - y.t) <= 1e-6 * Math.max(1, y.t);
+        if (!same && !tie) problems.push(`ray ${index}: ${key(x)} vs ${key(y)}`);
+        if (a.any(ray) !== b.any(ray)) problems.push(`ray ${index}: any differs`);
+    });
+    return problems;
+}
+
+/** An addInstance scene with the starting instances added and their trees placed (one group, members 0-3). */
+async function ownScene(options: Partial<SceneTreesOptions> = {}) {
+    const gpu: FakeGpu = createFakeGpu({}, { features: ['subgroups'], kernels: { ...SCENE_KERNELS, bvhTopLevelGather: gatherStandIn } });
+    const pool = new HeldPool();
+    const scene = await SceneTrees.create(gpu.device, { gpuFirstTrees: false, workers: pool, topLevel: 'cpu', weld: false, ...options });
+    const meshes = GEOMETRIES.map((geometry) => scene.addMesh(geometry));
+    const instances = startingInstances();
+    const handles = instances.map((instance) => scene.addInstance({ ...instance, mesh: meshes[instance.meshSlot], static: instance.meshSlot < 4 }));
+    const frame = () => {
+        const encoder = gpu.createEncoder();
+        scene.update(encoder);
+        gpu.submit(encoder);
+    };
+    frame();
+    await scene.whenBuilt();
+    frame();
+    expect(scene.counts).toMatchObject({ mergedGroups: 1, mergedInstances: 4 });
+    expect(await disagreements(scene, instances)).toEqual([]);
+    return { gpu, pool, scene, meshes, instances, handles, frame };
+}
+
+const isGroupGeometry = (geometry: MeshGeometry) => !GEOMETRIES.includes(geometry);
+const moveOf = (seed: number): Mat4 => randomAffine(createRandom(seed), { extent: 4 });
+
+describe('merged static instances leave their groups', () => {
+    const variants: { name: string; nodeFormat: NodeFormat; triangleLeaves: TriangleLeaves }[] = [
+        { name: 'f32 nodes, records', nodeFormat: 'f32', triangleLeaves: 'records' },
+        { name: 'quantized nodes, records', nodeFormat: 'quantized', triangleLeaves: 'records' },
+        { name: 'quantized nodes, indexed', nodeFormat: 'quantized', triangleLeaves: 'indexed' },
+    ];
+    for (const variant of variants) {
+        it(`a moved one (${variant.name}): seen where it merged until the update that has both the group's tree without it and its mesh's own, then where it moved`, async () => {
+            const { pool, scene, instances, handles, frame } = await ownScene({ nodeFormat: variant.nodeFormat, triangleLeaves: variant.triangleLeaves });
+            const moved = instances.map((instance, index) => (index === 0 ? { ...instance, objectToWorld: moveOf(70) } : instance));
+            // Its mesh's own tree (it had none: merged away) is held, so the group's new tree comes first.
+            pool.holds = (geometry) => geometry === GEOMETRIES[0];
+            scene.setTransform(handles[0], moved[0].objectToWorld);
+            expect(scene.instanceStatus(handles[0])).toEqual({ mergedInto: 0, leaving: 'changed' });
+            frame();
+            expect(await disagreements(scene, instances)).toEqual([]);
+            await settle();
+            expect(pool.waiting).toBe(1);
+            // The group's tree without it has arrived; its mesh's tree is still coming: the group's tree waits.
+            frame();
+            expect(scene.counts.regroups).toBe(0);
+            expect(scene.instanceStatus(handles[0]).leaving).toBe('changed');
+            expect(await disagreements(scene, instances)).toEqual([]);
+            pool.release();
+            await scene.whenBuilt();
+            frame();
+            // One update switches both: the instance on its own, where it moved; the group without it.
+            expect(scene.instanceStatus(handles[0])).toEqual({ mergedInto: null, leaving: null });
+            expect(scene.counts).toMatchObject({ mergedGroups: 1, mergedInstances: 3, unmerged: 1, regroups: 1 });
+            expect(scene.groupStatus(0).sourceInstances).toEqual([401, 402, 403]);
+            expect(await disagreements(scene, moved)).toEqual([]);
+            // From now on it is an ordinary instance: it moves at the next update.
+            const again = moved.map((instance, index) => (index === 0 ? { ...instance, objectToWorld: moveOf(71) } : instance));
+            scene.setTransform(handles[0], again[0].objectToWorld);
+            frame();
+            expect(await disagreements(scene, again)).toEqual([]);
+            scene.dispose();
+        });
+    }
+
+    it("the other order: its mesh's tree first (unused while it is merged), then the group's tree, and the switch", async () => {
+        const { pool, scene, instances, handles, frame } = await ownScene();
+        const moved = instances.map((instance, index) => (index === 1 ? { ...instance, objectToWorld: moveOf(72) } : instance));
+        pool.holds = isGroupGeometry;
+        scene.setTransform(handles[1], moved[1].objectToWorld);
+        frame();
+        await settle();
+        frame();
+        expect(scene.meshStatus(1).builtBy).toBe('tinybvh');
+        // Its mesh has a tree now, but rays still see it only where it merged.
+        expect(await disagreements(scene, instances)).toEqual([]);
+        pool.release();
+        await scene.whenBuilt();
+        frame();
+        expect(await disagreements(scene, moved)).toEqual([]);
+        scene.dispose();
+    });
+
+    it('removed, hidden, re-masked and re-materialed ones: each leaves at its group switch, removed ones gone and their handles free from then on', async () => {
+        const { pool, scene, instances, handles, frame } = await ownScene();
+        // Every member leaves, so the group gets no new version: it goes once the changed ones' own meshes have trees.
+        pool.holds = (geometry) => geometry === GEOMETRIES[2];
+        scene.removeInstance(handles[0]);
+        scene.setInstance(handles[1], { visible: false });
+        scene.setInstance(handles[2], { material: 11 });
+        scene.setInstance(handles[3], { mask: 0x0f });
+        expect(scene.instanceStatus(handles[1]).leaving).toBe('changed');
+        expect(scene.instanceStatus(handles[0]).leaving).toBe('removed');
+        frame();
+        await settle();
+        frame();
+        // Still merged (mesh 2's tree is held): rays see all four as they merged, the removed one too.
+        expect(scene.counts.mergedGroups).toBe(1);
+        expect(await disagreements(scene, instances)).toEqual([]);
+        pool.release();
+        await scene.whenBuilt();
+        frame();
+        // Every member left: the group goes, in the update that traces them on their own.
+        expect(scene.counts).toMatchObject({ mergedGroups: 0, mergedInstances: 0, unmerged: 4 });
+        const now = [{ ...instances[2], material: 11 }, { ...instances[3], mask: 0x0f }, instances[4]];
+        expect(await disagreements(scene, now)).toEqual([]);
+        // Re-masked: the ray masks see it as an ordinary instance of mask 0x0f.
+        const masked = RAYS.slice(0, 300).map((ray) => ({ ...ray, mask: 0xf0 }));
+        expect(await disagreements(scene, now, masked)).toEqual([]);
+        // The removed one's handle is free again.
+        expect(scene.addInstance({ mesh: 4, objectToWorld: moveOf(73) })).toBe(handles[0]);
+        scene.dispose();
+    });
+
+    it('a stream of changes never starves a group: leaves asked while a version builds go into the next one', async () => {
+        const { pool, scene, instances, handles, frame } = await ownScene();
+        pool.holds = isGroupGeometry;
+        const first = instances.map((instance, index) => (index === 0 ? { ...instance, objectToWorld: moveOf(74) } : instance));
+        scene.setTransform(handles[0], first[0].objectToWorld);
+        frame();
+        // While the version without instance 0 builds, instance 2 moves: it waits for the next version.
+        const second = first.map((instance, index) => (index === 2 ? { ...instance, objectToWorld: moveOf(75) } : instance));
+        scene.setTransform(handles[2], second[2].objectToWorld);
+        frame();
+        expect(pool.waiting).toBe(1);
+        pool.release();
+        // whenBuilt waits for the version building, not for the next (it starts at the update that places this one).
+        await scene.whenBuilt();
+        frame();
+        // Instance 0 has left; instance 2 is still seen where it merged, its group's next version starting.
+        expect(scene.counts).toMatchObject({ regroups: 1, unmerged: 1 });
+        expect(scene.instanceStatus(handles[2]).leaving).toBe('changed');
+        expect(await disagreements(scene, [...first.slice(0, 2), instances[2], ...first.slice(3)])).toEqual([]);
+        frame();
+        await scene.whenBuilt();
+        frame();
+        expect(scene.counts).toMatchObject({ regroups: 2, unmerged: 2, mergedInstances: 2 });
+        expect(await disagreements(scene, second)).toEqual([]);
+        scene.dispose();
+    });
+
+    it('a reshaped merged-away mesh: its instance leaves, and is seen with its new shape from the switch', async () => {
+        const { scene, instances, frame } = await ownScene();
+        scene.replaceMesh(3, GEOMETRIES[1]);
+        frame();
+        expect(await disagreements(scene, instances)).toEqual([]);
+        await scene.whenBuilt();
+        frame();
+        // Mesh 3 now holds mesh 1's geometry: instance 3 traces it.
+        expect(await disagreements(scene, instances.map((instance, index) => (index === 3 ? { ...instance, meshSlot: 1 } : instance)))).toEqual([]);
+        scene.dispose();
+    });
+
+    it("GPU top level: the leaving instance's record waits in the shape, emptied; the switch writes it and the group's new tree with no new shape", async () => {
+        const { pool, scene, instances, handles, frame } = await ownScene({ topLevel: 'auto' });
+        const top = (scene as unknown as { gpuTopLevel: GpuTopLevel }).gpuTopLevel;
+        const moved = instances.map((instance, index) => (index === 1 ? { ...instance, objectToWorld: moveOf(76) } : instance));
+        pool.holds = isGroupGeometry;
+        scene.setTransform(handles[1], moved[1].objectToWorld);
+        frame();
+        await settle();
+        frame();
+        // Its record is in the shape now, empty (instance index only), and the group's tree is the old one.
+        expect(top.inShape(handles[1])).toBe(true);
+        expect(recordOf(scene, 401)).toEqual([...new Array(INSTANCE_WORD.instanceIndex).fill(0), 401, 0]);
+        const groupRoot = scene.groupStatus(0).placement!.nodeOffset;
+        expect(recordOf(scene, MERGED_INSTANCE_INDEX)[INSTANCE_WORD.rootNodeOffset]).toBe(groupRoot);
+        const shapes = top.counters.shapesBuilt;
+        pool.release();
+        await scene.whenBuilt();
+        frame();
+        // The switch: its record as the CPU top level writes it, at its new transform; the group's record on its new tree.
+        const mesh = scene.meshStatus(1).placement!;
+        const cpu = buildTopLevel([{ instanceIndex: 401, nodeOffset: mesh.nodeOffset, triangleOffset: mesh.triangleOffset, meshBounds: [0, 0, 0, 0, 0, 0], objectToWorld: moved[1].objectToWorld }]);
+        const expected = Array.from(new Uint32Array(cpu.buffer, TOP_LEVEL_HEADER_WORDS * 4, INSTANCE_RECORD_WORDS));
+        expect(recordOf(scene, 401)).toEqual(expected);
+        expect(recordOf(scene, MERGED_INSTANCE_INDEX)[INSTANCE_WORD.rootNodeOffset]).toBe(scene.groupStatus(0).placement!.nodeOffset);
+        expect(scene.groupStatus(0).placement!.triangleCount).toBe(GEOMETRIES.slice(0, 4).reduce((total, geometry, mesh) => total + (mesh === 1 ? 0 : (geometry.indices?.length ?? geometry.positions.length / 3) / 3), 0));
+        expect(top.counters.shapesBuilt).toBe(shapes);
+        scene.dispose();
+    });
+
+    it("GPU top level: the group's new tree waits until the shape rays use holds the leaving instance's record", async () => {
+        const { scene, instances, handles, frame } = await ownScene({ topLevel: 'auto' });
+        const top = (scene as unknown as { gpuTopLevel: GpuTopLevel }).gpuTopLevel;
+        // As if the shape with its record were still building when every tree has come.
+        const inShape = vi.spyOn(top, 'inShape').mockReturnValue(false);
+        scene.setTransform(handles[3], moveOf(77));
+        frame();
+        await scene.whenBuilt();
+        frame();
+        frame();
+        expect(scene.instanceStatus(handles[3]).leaving).toBe('changed');
+        expect(scene.counts.regroups).toBe(0);
+        expect(traced(recordOf(scene, 403)[INSTANCE_WORD.flags])).toBe(false);
+        inShape.mockRestore();
+        frame();
+        expect(scene.counts.regroups).toBe(1);
+        expect(traced(recordOf(scene, 403)[INSTANCE_WORD.flags])).toBe(true);
+        expect(instances.length).toBe(5);
+        scene.dispose();
+    });
+});
+
+/** The record of an instance index in the scene's top level (the first, if several). */
+function recordOf(scene: SceneTrees, instanceIndex: number): number[] {
+    const words = new Uint32Array((scene.buffers.topLevel as unknown as FakeBuffer).bytes.buffer);
+    for (let record = 0; record < words[TOP_HEADER_WORD.instanceCount]; record++) {
+        const base = TOP_LEVEL_HEADER_WORDS + record * INSTANCE_RECORD_WORDS;
+        if (words[base + INSTANCE_WORD.instanceIndex] === instanceIndex) return Array.from(words.subarray(base, base + INSTANCE_RECORD_WORDS));
+    }
+    throw new Error(`no record for ${instanceIndex}`);
+}
+
+/** A scene reading a host table, its static slots merged (slots 0-3), trees placed. */
+async function sourcedScene(topLevel: 'auto' | 'cpu', options: Partial<SceneTreesOptions> = {}) {
+    const gpu: FakeGpu = createFakeGpu({}, { features: ['subgroups'], kernels: { ...SCENE_KERNELS, bvhTopLevelGather: gatherMergedRecordsStandIn(HOST_INSTANCE_SOURCE_STAND_IN) } });
+    const host = new HostInstanceTable(gpu.device, 32);
+    const source = host.source();
+    const snapshot = vi.spyOn(source, 'snapshot');
+    const pool = new HeldPool();
+    const warnings: string[] = [];
+    const scene = await SceneTrees.create(gpu.device, { gpuFirstTrees: false, workers: pool, topLevel, mergeStaticInstances: true, instanceSource: source, warn: (message) => warnings.push(message), ...options });
+    GEOMETRIES.forEach((geometry, mesh) => scene.addMesh(geometry, { handle: mesh }));
+    const instances = startingInstances();
+    instances.forEach((instance, slot) => host.write(slot, instance, instance.meshSlot < 4));
+    const frame = (changes?: SceneTreesUpdateOptions) => {
+        const encoder = gpu.createEncoder();
+        scene.update(encoder, changes);
+        gpu.submit(encoder);
+    };
+    frame({ instanceSetChanged: true });
+    await scene.whenBuilt();
+    frame();
+    expect(scene.counts).toMatchObject({ mergedGroups: 1, mergedInstances: 4 });
+    expect(await disagreements(scene, instances)).toEqual([]);
+    return { gpu, host, snapshot, pool, scene, instances, frame, warnings };
+}
+
+const traced = (flags: number) => (flags & (INSTANCE_FLAG.visible | INSTANCE_FLAG.contributesToGi)) === (INSTANCE_FLAG.visible | INSTANCE_FLAG.contributesToGi);
+
+describe('merged static instances leave their groups, through an instance source', () => {
+    it("GPU top level: a slot named in staticChanged stays emptied while its mesh's tree is in, and the switch lets the gather read the host's entry", async () => {
+        const { host, snapshot, pool, scene, instances, frame } = await sourcedScene('auto');
+        const snapshots = snapshot.mock.calls.length;
+        // The host moves slot 0 in its own table, and names it: its mesh's tree comes first, the group's is held.
+        const moved = { ...instances[0], objectToWorld: moveOf(80) };
+        host.write(0, moved, true);
+        pool.holds = isGroupGeometry;
+        frame({ instancesChanged: true, staticChanged: [0] });
+        expect(scene.instanceStatus(0)).toEqual({ mergedInto: 0, leaving: 'changed' });
+        await settle();
+        frame();
+        expect(scene.meshStatus(0).builtBy).toBe('tinybvh');
+        // The slot's mesh has a tree now, and the host's entry is live: the merged bit keeps its record empty (not traced twice).
+        expect(traced(recordOf(scene, 400)[INSTANCE_WORD.flags])).toBe(false);
+        expect(recordOf(scene, MERGED_INSTANCE_INDEX)[INSTANCE_WORD.rootNodeOffset]).toBe(scene.groupStatus(0).placement!.nodeOffset);
+        pool.release();
+        await scene.whenBuilt();
+        frame();
+        const mesh = scene.meshStatus(0).placement!;
+        const cpu = buildTopLevel([{ instanceIndex: 400, nodeOffset: mesh.nodeOffset, triangleOffset: mesh.triangleOffset, meshBounds: [0, 0, 0, 0, 0, 0], objectToWorld: moved.objectToWorld }]);
+        expect(recordOf(scene, 400)).toEqual(Array.from(new Uint32Array(cpu.buffer, TOP_LEVEL_HEADER_WORDS * 4, INSTANCE_RECORD_WORDS)));
+        expect(scene.counts).toMatchObject({ mergedInstances: 3, unmerged: 1, regroups: 1 });
+        // Moves and staticChanged took no snapshot of their own.
+        expect(snapshot.mock.calls.length).toBe(snapshots);
+        scene.dispose();
+    });
+
+    it('CPU top level: rays see a named slot where it merged until the switch, then where the host moved it', async () => {
+        const { host, pool, scene, instances, frame } = await sourcedScene('cpu');
+        const moved = instances.map((instance, index) => (index === 2 ? { ...instance, objectToWorld: moveOf(81) } : instance));
+        host.write(2, moved[2], true);
+        pool.holds = (geometry) => geometry === GEOMETRIES[2];
+        frame({ instancesChanged: true, staticChanged: [2] });
+        expect(await disagreements(scene, instances)).toEqual([]);
+        await settle();
+        frame();
+        expect(await disagreements(scene, instances)).toEqual([]);
+        pool.release();
+        await scene.whenBuilt();
+        frame();
+        expect(await disagreements(scene, moved)).toEqual([]);
+        scene.dispose();
+    });
+
+    it('removals come from the set change\'s snapshot; a changed slot not named is caught there too, with one warning', async () => {
+        const { host, scene, instances, frame, warnings } = await sourcedScene('cpu');
+        // Slot 1 removed, slot 3 moved without being named.
+        host.write(1, null);
+        const moved = { ...instances[3], objectToWorld: moveOf(82) };
+        host.write(3, moved, true);
+        frame({ instanceSetChanged: true, instancesChanged: true });
+        expect(scene.instanceStatus(1).leaving).toBe('removed');
+        expect(scene.instanceStatus(3).leaving).toBe('changed');
+        expect(warnings.filter((warning) => /without staticChanged/.test(warning))).toHaveLength(1);
+        // Until the switch, rays see both where they merged (slot 1 removed from the host table included).
+        expect(await disagreements(scene, instances)).toEqual([]);
+        await scene.whenBuilt();
+        frame();
+        expect(await disagreements(scene, [instances[0], instances[2], moved, instances[4]])).toEqual([]);
+        expect(scene.counts).toMatchObject({ mergedInstances: 2, unmerged: 2 });
+        scene.dispose();
+    });
+
+    it("a merged-away mesh another slot starts to use gets its own tree; staticChanged without a source throws", async () => {
+        const { host, scene, instances, frame } = await sourcedScene('cpu');
+        const extra = { meshSlot: 0, instanceIndex: 600, objectToWorld: moveOf(83) };
+        host.write(9, extra);
+        frame({ instanceSetChanged: true });
+        expect(scene.meshStatus(0).mergedInto).toBeNull();
+        expect(scene.instanceStatus(0).mergedInto).toBe(0);
+        await scene.whenBuilt();
+        frame();
+        expect(await disagreements(scene, [...instances, extra])).toEqual([]);
+        scene.dispose();
+
+        const gpu = createFakeGpu({}, { features: ['subgroups'] });
+        const plain = await SceneTrees.create(gpu.device, { gpuFirstTrees: false, workers: { worker: 'never' } });
+        expect(() => plain.update(gpu.createEncoder(), { staticChanged: [0] })).toThrow(/instanceSource/);
+        plain.update(gpu.createEncoder(), { staticChanged: [] });
+        plain.dispose();
+    });
+});

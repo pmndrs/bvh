@@ -5,6 +5,23 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **Merged static instances leave their groups instead of throwing.** **Behaviour change:** `setTransform`,
+  `setInstance` (visibility, `contributesToGi`, mask or material), `removeInstance` and `replaceMesh` on a merged
+  instance (or its merged-away mesh) no longer throw: the instance leaves its group. The group's next version (its
+  world-space triangles without it, copied bit for bit) is built as a new generation of its mesh (GPU first, tinybvh as
+  the fallback), one version at a time. Rays see the instance where it merged until the first update that has the
+  group's new tree, the instance's own mesh tree (a merged-away mesh is built from the geometry it now keeps) and its
+  record in the top level's shape; that update places the tree and traces the instance on its own, so it is never
+  seen twice or missing. A group every member leaves goes. A merged-away mesh that gets a new instance builds a tree
+  of its own instead of throwing. No opt-out: the throws only ever stopped a call the caller meant (code that needs to
+  know uses `instanceStatus`), and nothing in the package relied on them (`/three`'s sync never moves or removes
+  merged objects). The cost a wrong `static: true` now has is a rebuild of its group instead of an error.
+  With an instance source, `update(encoder, { staticChanged })` names the static slots that changed; removed slots and
+  unnamed changes are found in the set change's snapshot (the latter reported once through `warn`). New:
+  `SceneInstanceStatus.leaving`, `counts.unmerged`, `counts.regroups`; `instanceStatus` knows a removed instance until
+  its group's switch. `whenBuilt` waits for a group's next version that can start. Merged groups' world-space
+  geometry stays on the CPU (a regroup slices it): it is no longer moved into tinybvh's worker (it is copied), which
+  keeps it on the main thread with `refine: true` or without `subgroups`; merged-away meshes keep their geometry.
 - **Merged static instances through an instance source**: `SceneTrees` with an `instanceSource` merges static
   instances when asked (`mergeStaticInstances: true`; it stays off by default with a source, and no longer throws).
   The source's snapshot marks static slots in a new optional `static` array. The GPU top level keeps the merged
