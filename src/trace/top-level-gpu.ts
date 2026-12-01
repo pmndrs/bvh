@@ -41,7 +41,11 @@
  * record has `INSTANCE_FLAG.merged`, `instanceIndex` 0xffffffff and the
  * identity transform. Its transform can never change: {@link GpuTopLevel.setTransform}
  * and {@link GpuTopLevel.setInstance} throw for one, and shape builds refuse
- * a merged record that isn't the identity.
+ * a merged record that isn't the identity. With an instance source, the
+ * groups' records live in this class's table beside the source's
+ * (`mergedRecords`): each record names a source slot (`2 * slot`) or one of
+ * its own (`2 * slot + 1`), and a bit per source slot empties the records of
+ * slots whose instances are merged ({@link GpuTopLevel.setSourceSlotMerged}).
  *
  * Needs `subgroups` (the refit). Without them the declared fallback is the
  * CPU top level (`buildTopLevel`), rebuilt when something changed; `SceneTrees`
@@ -177,6 +181,13 @@ export interface GpuTopLevelInstanceSnapshot {
     readonly flags: Uint32Array;
     /** Each instance's `BvhHit.instance`. Only the CPU top level reads it (`SceneTrees` without subgroups). */
     readonly instanceIndices: Uint32Array;
+    /**
+     * Optional, one entry per instance: non-zero marks the instance static (it
+     * never moves), which `SceneTrees` with `mergeStaticInstances: true` may
+     * merge into a world-space group mesh, as `addInstance`'s `static: true`.
+     * `GpuTopLevel` itself ignores it. Left out, no instance is static.
+     */
+    readonly static?: Uint8Array;
 }
 
 /**
@@ -239,6 +250,17 @@ export interface GpuTopLevelOptions {
      * table this class keeps, filled with `setInstance`.
      */
     readonly instanceSource?: GpuTopLevelInstanceSource;
+    /**
+     * With an `instanceSource`: the top level also keeps records of its own
+     * beside the source's (`SceneTrees`' merged static groups, through
+     * {@link GpuTopLevel.setInstance}), and empties the records of source
+     * slots whose instances are merged ({@link GpuTopLevel.setSourceSlotMerged}).
+     * The gather then reads each record from the source or from its own
+     * table, by record key (`2 * slot` for a source slot, `2 * slot + 1` for
+     * its own), and a bit per source slot. Source slots must be below 2^31.
+     * Default false: the source alone, as before.
+     */
+    readonly mergedRecords?: boolean;
     /** `worker` (default) builds shapes in a module worker; `main` on this thread (on a later turn). */
     readonly buildIn?: 'worker' | 'main';
     /** Read the refit's stats back for counters and warnings. Off by default: then nothing is ever read back. */
@@ -336,12 +358,86 @@ fn bvhGatherSourceTransform(slot: u32) -> BvhGatherTransform {
 `;
 
 /**
+ * With an instance source and records of its own (`GpuTopLevelOptions.mergedRecords`):
+ * each record names a source slot (`2 * slot`) or a slot of the table this
+ * class keeps (`2 * slot + 1`), and the source slots set in the merged bitset
+ * are emptied (their instances are in a merged static group's mesh).
+ */
+const MERGED_RECORDS_WGSL = /* wgsl */ `
+// The table this class keeps, for its own records (merged static groups): seven vec4 per slot.
+@group(0) @binding(5) var<storage, read> bvhGatherInstances: array<vec4u>;
+// One bit per source slot: set while the slot's instance is in a merged static group's mesh, so its record stays empty.
+@group(0) @binding(6) var<storage, read> bvhGatherMergedSources: array<u32>;
+
+const BVH_GATHER_ENTRY_VEC4S: u32 = ${TOP_LEVEL_INSTANCE_ENTRY_WORDS / 4}u;
+
+fn bvhGatherOwnInstance(slot: u32) -> BvhGatherInstance {
+    if (slot >= bvhGatherParams.instanceCapacity) {
+        return BvhGatherInstance(0u, 0u, 0u, false);
+    }
+    let ids = bvhGatherInstances[slot * BVH_GATHER_ENTRY_VEC4S + 6u];
+    return BvhGatherInstance(ids.x, ids.y, ids.z, ids.w != 0u);
+}
+
+fn bvhGatherOwnTransform(slot: u32) -> BvhGatherTransform {
+    let entryBase = slot * BVH_GATHER_ENTRY_VEC4S;
+    return BvhGatherTransform(
+        bitcast<vec4f>(bvhGatherInstances[entryBase]),
+        bitcast<vec4f>(bvhGatherInstances[entryBase + 1u]),
+        bitcast<vec4f>(bvhGatherInstances[entryBase + 2u]),
+        bvhGatherInstances[entryBase + 3u],
+        bvhGatherInstances[entryBase + 4u],
+        bvhGatherInstances[entryBase + 5u],
+    );
+}
+
+fn bvhGatherSourceMerged(slot: u32) -> bool {
+    let word = slot >> 5u;
+    return word < arrayLength(&bvhGatherMergedSources) && (bvhGatherMergedSources[word] & (1u << (slot & 31u))) != 0u;
+}
+
+// A record's instance: its own table's (odd keys) or the source's (even keys), not live while merged.
+fn bvhGatherRecordInstance(key: u32) -> BvhGatherInstance {
+    let slot = key >> 1u;
+    if ((key & 1u) != 0u) {
+        return bvhGatherOwnInstance(slot);
+    }
+    var instance = bvhGatherSourceInstance(slot);
+    if (bvhGatherSourceMerged(slot)) {
+        instance.live = false;
+    }
+    return instance;
+}
+
+fn bvhGatherRecordTransform(key: u32) -> BvhGatherTransform {
+    let slot = key >> 1u;
+    if ((key & 1u) != 0u) {
+        return bvhGatherOwnTransform(slot);
+    }
+    return bvhGatherSourceTransform(slot);
+}
+`;
+
+/** Options of {@link topLevelGatherWgsl}. */
+export interface TopLevelGatherWgslOptions {
+    /** With a source: records of the class's own table beside the source's, and source slots emptied while merged (`GpuTopLevelOptions.mergedRecords`). */
+    readonly mergedRecords?: boolean;
+}
+
+/**
  * The gather kernel: its own bindings in group 0, and the instance reads of
  * `sourceWgsl` (a {@link GpuTopLevelInstanceSource}'s, its bindings in groups
  * 1 and up) or, without one, of the table this class keeps. Everything it
- * declares starts with `bvhGather`, besides the instance box.
+ * declares starts with `bvhGather`, besides the instance box. With
+ * `mergedRecords` (and a source), the kernel reads its records through
+ * `bvhGatherRecordInstance` and `bvhGatherRecordTransform`, which pick the
+ * source or the class's own table by record key; without it the text is
+ * what it always was.
  */
-export function topLevelGatherWgsl(sourceWgsl?: string): string {
+export function topLevelGatherWgsl(sourceWgsl?: string, options: TopLevelGatherWgslOptions = {}): string {
+    const mixed = sourceWgsl !== undefined && options.mergedRecords === true;
+    const readInstance = mixed ? 'bvhGatherRecordInstance' : 'bvhGatherSourceInstance';
+    const readTransform = mixed ? 'bvhGatherRecordTransform' : 'bvhGatherSourceTransform';
     return /* wgsl */ `${BVH_INSTANCE_BOX_WGSL}
 struct BvhGatherParams {
     recordCount: u32,
@@ -395,7 +491,7 @@ const BVH_GATHER_FLAG_MIRRORED: u32 = ${INSTANCE_FLAG.mirrored}u;
 // The mask bits of an instance every ray sees.
 const BVH_GATHER_MASK_ALL: u32 = ${hex(0xff << INSTANCE_MASK_SHIFT)};
 const BVH_GATHER_FLAGS_KEPT: u32 = ${hex(RECORD_FLAGS_KEPT)};
-${sourceWgsl ?? OWN_TABLE_SOURCE_WGSL}
+${sourceWgsl ?? OWN_TABLE_SOURCE_WGSL}${mixed ? MERGED_RECORDS_WGSL : ''}
 @compute @workgroup_size(${GATHER_WORKGROUP_SIZE})
 fn bvhTopLevelGather(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) groups: vec3u) {
     // 2D dispatch, so very many instances stay under the per-dimension workgroup limit.
@@ -408,7 +504,7 @@ fn bvhTopLevelGather(@builtin(global_invocation_id) id: vec3u, @builtin(num_work
     let boxBase = record * BVH_GATHER_BOX_VEC4S;
 
     // Rays see the instance only if it is live, traced (visible and contributing) and its mesh tree is placed.
-    let instance = bvhGatherSourceInstance(slot);
+    let instance = ${readInstance}(slot);
     var traced = instance.live && (instance.flags & BVH_GATHER_FLAG_TRACED) == BVH_GATHER_FLAG_TRACED && instance.meshSlot < bvhGatherParams.meshCapacity;
     var meshLower = vec4u(0u);
     var meshUpper = vec4u(0u);
@@ -428,7 +524,7 @@ fn bvhTopLevelGather(@builtin(global_invocation_id) id: vec3u, @builtin(num_work
         return;
     }
 
-    let transform = bvhGatherSourceTransform(slot);
+    let transform = ${readTransform}(slot);
     bvhGatherTopLevel[recordBase] = transform.worldToObject0;
     bvhGatherTopLevel[recordBase + 1u] = transform.worldToObject1;
     bvhGatherTopLevel[recordBase + 2u] = transform.worldToObject2;
@@ -451,6 +547,15 @@ const GATHER_SOURCE_GROUP_ENTRIES: readonly GPUBindGroupLayoutEntry[] = [
     { binding: 3, visibility: SHADER_STAGE_COMPUTE, buffer: { type: 'storage' } },
     { binding: 4, visibility: SHADER_STAGE_COMPUTE, buffer: { type: 'uniform' } },
 ];
+
+/** With `mergedRecords`: group 0 also binds the table the class keeps (5) and the merged source slots' bits (6). */
+const GATHER_MERGED_RECORDS_ENTRIES: readonly GPUBindGroupLayoutEntry[] = [
+    { binding: 5, visibility: SHADER_STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+    { binding: 6, visibility: SHADER_STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+];
+
+/** The largest source slot a top level with `mergedRecords` takes (record keys are `2 * slot`). */
+export const MAX_MERGED_RECORDS_SOURCE_SLOT = 0x7fffffff;
 
 /**
  * A snapshot's arrays checked and copied into a shape build's input (the
@@ -476,6 +581,7 @@ export function topLevelInputFromSnapshot(snapshot: GpuTopLevelInstanceSnapshot,
 /** Throws a RangeError for a snapshot whose arrays don't agree (or that names a slot twice); returns its instance count. */
 export function checkInstanceSnapshot(snapshot: GpuTopLevelInstanceSnapshot, where: string): number {
     const count = snapshot.slots.length;
+    // `static` is not checked here: the top level ignores it (SceneTrees checks it when it merges).
     const sizes = { meshSlots: snapshot.meshSlots.length, flags: snapshot.flags.length, instanceIndices: snapshot.instanceIndices.length };
     for (const [name, length] of Object.entries(sizes)) {
         if (length !== count) throw new RangeError(`${where}: the instance snapshot has ${count} slots and ${length} ${name}`);
@@ -568,6 +674,16 @@ export class GpuTopLevel {
     private instanceTable: GPUBuffer | null;
     /** The caller's instance table (`instanceSource`), or null. */
     private readonly instanceSource: GpuTopLevelInstanceSource | null;
+    /** `mergedRecords`: records of the own table beside the source's, and merged source slots emptied. */
+    private readonly mergedRecords: boolean;
+    /** `mergedRecords`: one bit per source slot, set while it is merged (and its GPU copy). */
+    private mergedSourceWords: Uint32Array<ArrayBuffer> = new Uint32Array(4);
+    private mergedSources: GPUBuffer | null = null;
+    private mergedSourcesDirty = false;
+    /** Record keys of the shape in use ({@link inShape}). */
+    private shapeKeys = new Set<number>();
+    /** A shape was swapped in by {@link swapArrivedShape} since the last update: that update records the refit. */
+    private swappedSinceUpdate = false;
     /** Group 0's layout with an instance source (the pipeline's layout is explicit then). */
     private readonly gatherSourceLayout: GPUBindGroupLayout | null;
     private instanceWords: Uint32Array<ArrayBuffer>;
@@ -619,7 +735,10 @@ export class GpuTopLevel {
         this.rebuildCostRatio = options.rebuildCostRatio ?? TOP_LEVEL_REBUILD_COST_RATIO;
         this.qualityCheckIntervalMs = options.qualityCheckIntervalMs ?? QUALITY_CHECK_INTERVAL_MS;
         this.instanceSource = options.instanceSource ?? null;
-        this.gatherSourceLayout = this.instanceSource ? device.createBindGroupLayout({ label: `${this.label} top level gather`, entries: [...GATHER_SOURCE_GROUP_ENTRIES] }) : null;
+        this.mergedRecords = this.instanceSource !== null && options.mergedRecords === true;
+        this.gatherSourceLayout = this.instanceSource
+            ? device.createBindGroupLayout({ label: `${this.label} top level gather`, entries: [...GATHER_SOURCE_GROUP_ENTRIES, ...(this.mergedRecords ? GATHER_MERGED_RECORDS_ENTRIES : [])] })
+            : null;
         this.refit = new GpuBvhRefit(device, { label: `${this.label} top level refit`, diagnostics: options.diagnostics ?? false });
         // An empty top level: the header says 0 nodes, so every ray misses.
         this.topLevelBuffer = this.createTopLevelBuffer(TOP_LEVEL_HEADER_BYTES);
@@ -632,7 +751,8 @@ export class GpuTopLevel {
         this.instanceWords = new Uint32Array(initialInstances * TOP_LEVEL_INSTANCE_ENTRY_WORDS);
         this.instanceFloats = new Float32Array(this.instanceWords.buffer);
         this.transforms = new Float64Array(initialInstances * 16);
-        this.instanceTable = this.instanceSource ? null : this.createStorage('top level instances', this.instanceWords.byteLength);
+        this.instanceTable = this.instanceSource && !this.mergedRecords ? null : this.createStorage('top level instances', this.instanceWords.byteLength);
+        if (this.mergedRecords) this.mergedSources = this.createStorage('top level merged source slots', this.mergedSourceWords.byteLength);
         this.gatherParams = device.createBuffer({ label: `${this.label} top level gather params`, size: 16, usage: USAGE.UNIFORM | USAGE.COPY_DST });
     }
 
@@ -669,6 +789,7 @@ export class GpuTopLevel {
             this.primitiveBoxes.size +
             this.meshTable.size +
             (this.instanceTable?.size ?? 0) +
+            (this.mergedSources?.size ?? 0) +
             this.gatherParams.size +
             this.refit.memoryBytes
         );
@@ -685,7 +806,7 @@ export class GpuTopLevel {
         this.builder ??= createTopLevelBuilder({ worker: this.buildIn === 'main' ? 'never' : 'auto', warn: this.warn });
         this.compiling ??= (async () => {
             const source = this.instanceSource;
-            const module = this.device.createShaderModule({ label: `${this.label} top level gather`, code: topLevelGatherWgsl(source?.wgsl) });
+            const module = this.device.createShaderModule({ label: `${this.label} top level gather`, code: topLevelGatherWgsl(source?.wgsl, { mergedRecords: this.mergedRecords }) });
             // With an instance source the layout is explicit, so the caller's bind groups (made for its own layouts) fit it.
             const layout = source ? this.device.createPipelineLayout({ label: `${this.label} top level gather`, bindGroupLayouts: [this.gatherSourceLayout!, ...source.bindGroupLayouts] }) : 'auto';
             const [gather] = await Promise.all([
@@ -803,6 +924,82 @@ export class GpuTopLevel {
         this.markDirty(slot);
     }
 
+    /**
+     * `mergedRecords`: whether source slot `slot`'s instance is merged into a
+     * static group's mesh, so its record stays empty (from the next `update`;
+     * the bit reaches the GPU before that update's refit pass, which it asks
+     * for). Shape builds count the slot as hidden while it is set.
+     */
+    setSourceSlotMerged(slot: number, merged: boolean): void {
+        this.checkLive();
+        if (!this.mergedRecords) throw new Error('@pmndrs/bvh: GpuTopLevel.setSourceSlotMerged needs an instanceSource and mergedRecords: true');
+        if (!Number.isInteger(slot) || slot < 0 || slot > MAX_MERGED_RECORDS_SOURCE_SLOT) throw new RangeError(`source slot must be an integer from 0 to ${MAX_MERGED_RECORDS_SOURCE_SLOT}, got ${slot}`);
+        const word = slot >>> 5;
+        if (word >= this.mergedSourceWords.length) {
+            if (!merged) return;
+            let length = this.mergedSourceWords.length;
+            while (length <= word) length *= 2;
+            const grown = new Uint32Array(length);
+            grown.set(this.mergedSourceWords);
+            this.mergedSourceWords = grown;
+            if (this.mergedSources) this.retired.push(this.mergedSources);
+            this.mergedSources = this.createStorage('top level merged source slots', grown.byteLength);
+        }
+        const bit = 1 << (slot & 31);
+        const before = this.mergedSourceWords[word];
+        this.mergedSourceWords[word] = merged ? before | bit : before & ~bit;
+        if (this.mergedSourceWords[word] === before) return;
+        this.mergedSourcesDirty = true;
+        this.instancesChanged = true;
+    }
+
+    /** `mergedRecords`: whether source slot `slot` is set merged ({@link setSourceSlotMerged}). */
+    isSourceSlotMerged(slot: number): boolean {
+        const word = slot >>> 5;
+        return word < this.mergedSourceWords.length && (this.mergedSourceWords[word] & (1 << (slot & 31))) !== 0;
+    }
+
+    /**
+     * Whether the shape in use holds a record for `slot`. A shape that has
+     * arrived counts only once it is swapped in (by `update`, or before it by
+     * {@link swapArrivedShape}): its swap can still fail. `table` says which
+     * slots: `'own'` (this class's table, the default) or `'source'` (an
+     * instance source's). A record in the shape is traced as soon as its
+     * instance and mesh are, with no new shape.
+     */
+    inShape(slot: number, table: 'own' | 'source' = 'own'): boolean {
+        const key = this.mergedRecords ? slot * 2 + (table === 'own' ? 1 : 0) : slot;
+        if (!this.mergedRecords && (table === 'source') !== (this.instanceSource !== null)) return false;
+        return this.shapeKeys.has(key);
+    }
+
+    /**
+     * Swaps in a shape that has arrived now rather than at the next `update`,
+     * which then records the refit it needs (`SceneTrees` calls it at the start
+     * of its update, so what it decides from {@link inShape} holds for the
+     * update). Returns the failure, with the shape dropped and the old one in
+     * use, or null. `deepestMesh` as in `update`. A buffer the shape outgrows
+     * is freed by the update that follows, as every retired buffer is: the
+     * frames that read it were submitted before it (the update contract), and
+     * that update records only into the new one.
+     */
+    swapArrivedShape(deepestMesh: number): unknown {
+        this.checkLive();
+        if (!this.arrived) return null;
+        const arrived = this.arrived;
+        this.arrived = null;
+        try {
+            this.swap(arrived, deepestMesh);
+            this.swappedSinceUpdate = true;
+            return null;
+        } catch (error) {
+            // Tried once. A shape that can't be used (a limit, or too deep for the trace stack) is dropped: swap checks before
+            // writing anything, so the old shape stays whole and in use.
+            this.qualityRebuildsPaused = true;
+            return error;
+        }
+    }
+
     /** Whether `slot` holds a merged static group's record. */
     isMerged(slot: number): boolean {
         if (!this.occupied.has(slot)) return false;
@@ -853,20 +1050,17 @@ export class GpuTopLevel {
             changed = true;
         }
         this.writeInstanceTable();
+        if (this.mergedSourcesDirty && this.mergedSources) {
+            this.device.queue.writeBuffer(this.mergedSources, 0, this.mergedSourceWords);
+            this.mergedSourcesDirty = false;
+            changed = true;
+        }
         let failure: unknown = this.buildFailure;
         this.buildFailure = null;
-        if (this.arrived) {
-            // Tried once. A shape that can't be used (a limit, or too deep for the trace stack) is dropped:
-            // swap checks before writing anything, so the old shape stays whole and in use.
-            const arrived = this.arrived;
-            this.arrived = null;
-            try {
-                this.swap(arrived, frame.deepestMesh);
-                changed = true;
-            } catch (error) {
-                failure ??= error;
-                this.qualityRebuildsPaused = true;
-            }
+        failure ??= this.swapArrivedShape(frame.deepestMesh);
+        if (this.swappedSinceUpdate) {
+            this.swappedSinceUpdate = false;
+            changed = true;
         }
         this.writeGatherParams();
         try {
@@ -885,7 +1079,7 @@ export class GpuTopLevel {
         this.disposed = true;
         this.builder?.dispose();
         this.refit.dispose();
-        for (const buffer of [...this.retired, this.topLevelBuffer, this.recordSlots, this.primitiveBoxes, this.meshTable, this.instanceTable, this.gatherParams]) buffer?.destroy();
+        for (const buffer of [...this.retired, this.topLevelBuffer, this.recordSlots, this.primitiveBoxes, this.meshTable, this.instanceTable, this.mergedSources, this.gatherParams]) buffer?.destroy();
         this.retired = [];
         for (const resolve of this.idleWaiters.splice(0)) resolve();
     }
@@ -952,10 +1146,41 @@ export class GpuTopLevel {
     /** The build input: every occupied slot (hidden ones too, with `visible` 0 while not traced), or the instance source's snapshot. */
     snapshot(): TopLevelBuildInput {
         if (this.instanceSource) {
-            return topLevelInputFromSnapshot(this.instanceSource.snapshot(), (meshSlot, out, offset) => {
+            const sourced = topLevelInputFromSnapshot(this.instanceSource.snapshot(), (meshSlot, out, offset) => {
                 if ((meshSlot + 1) * 6 <= this.meshBounds.length) out.set(this.meshBounds.subarray(meshSlot * 6, meshSlot * 6 + 6), offset);
             });
+            return this.mergedRecords ? this.withOwnRecords(sourced) : sourced;
         }
+        return this.ownTableInput();
+    }
+
+    /** `mergedRecords`: the source's instances (keys `2 * slot`, merged ones hidden) and the own table's (keys `2 * slot + 1`) in one build input. */
+    private withOwnRecords(sourced: TopLevelBuildInput): TopLevelBuildInput {
+        const own = this.ownTableInput();
+        const sourceCount = sourced.slots.length;
+        const count = sourceCount + own.slots.length;
+        const slots = new Uint32Array(count);
+        const visible = new Uint8Array(count);
+        const merged = new Uint8Array(count);
+        sourced.slots.forEach((slot, index) => {
+            if (slot > MAX_MERGED_RECORDS_SOURCE_SLOT) throw new RangeError(`GpuTopLevel: with mergedRecords, source slots must be at most ${MAX_MERGED_RECORDS_SOURCE_SLOT}, got ${slot}`);
+            slots[index] = slot * 2;
+            visible[index] = this.isSourceSlotMerged(slot) ? 0 : sourced.visible[index];
+        });
+        own.slots.forEach((slot, index) => (slots[sourceCount + index] = slot * 2 + 1));
+        visible.set(own.visible, sourceCount);
+        if (own.merged) merged.set(own.merged, sourceCount);
+        const objectToWorld = new Float64Array(count * 16);
+        objectToWorld.set(sourced.objectToWorld);
+        objectToWorld.set(own.objectToWorld, sourceCount * 16);
+        const meshBounds = new Float32Array(count * 6);
+        meshBounds.set(sourced.meshBounds);
+        meshBounds.set(own.meshBounds, sourceCount * 6);
+        return { slots, visible, objectToWorld, meshBounds, ...(own.merged ? { merged } : {}) };
+    }
+
+    /** The build input of the table this class keeps: every occupied slot, hidden ones with `visible` 0. */
+    private ownTableInput(): TopLevelBuildInput {
         const slots = Uint32Array.from([...this.occupied].sort((a, b) => a - b));
         const count = slots.length;
         const visible = new Uint8Array(count);
@@ -1085,6 +1310,7 @@ export class GpuTopLevel {
         this.refit.setShape({ nodeWordOffset: nodeByteOffset / 4, nodeCount, parentSlots: shape.parentSlots, leafSlots: shape.leafSlots, generation });
         const recordCountChanged = recordCount !== this.current.recordCount;
         this.current = { recordCount, nodeCount, maxDepth: shape.maxDepth, generation };
+        this.shapeKeys = new Set(shape.recordSlots);
         if (recordCountChanged) this.gatherParamsDirty = true;
         this.counters.shapesBuilt++;
     }
@@ -1132,6 +1358,7 @@ export class GpuTopLevel {
     private gatherBindGroup(gather: GPUComputePipeline): GPUBindGroup {
         const buffers = [this.topLevelBuffer, this.meshTable, this.recordSlots, this.primitiveBoxes, this.gatherParams];
         if (this.instanceTable) buffers.push(this.instanceTable);
+        if (this.mergedSources) buffers.push(this.mergedSources);
         const cached = this.gatherGroup;
         if (cached && cached.buffers.every((buffer, index) => buffer === buffers[index])) return cached.group;
         const group = this.device.createBindGroup({
@@ -1189,7 +1416,7 @@ export class GpuTopLevel {
     }
 
     private checkOwnTable(where: string): void {
-        if (!this.instanceSource) return;
+        if (!this.instanceSource || this.mergedRecords) return;
         throw new Error(
             `@pmndrs/bvh: GpuTopLevel.${where}: this top level reads its instances from its instanceSource (your own table); ` +
                 'change them there, and pass instancesChanged (moves, hides) or instanceSetChanged (adds, removals) to update',

@@ -1,0 +1,4 @@
+{
+    "description": "SceneTrees with an instance source and merged static instances (gi's options: refine false, f32 nodes, one GPU batch per update): the GPU walk over the top level with mergedRecords (the host's records beside the groups' own, merged host slots emptied) must match the CPU-assembled scene after the load; merged slots the host moves, hides, re-masks, re-materials (named in staticChanged) or removes must be seen where they merged until the update after whenBuilt, then as the host has them; six rounds of late statics (on handles the groups' mesh-table entries held) must be seen from their group's first tree, and small groups combined.",
+    "timeoutMs": 300000
+}

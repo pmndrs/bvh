@@ -65,6 +65,8 @@ export class HostInstanceTable {
     private readonly entryWords = new Uint32Array(TOP_LEVEL_INSTANCE_ENTRY_WORDS);
     private readonly entryFloats = new Float32Array(this.entryWords.buffer);
     private readonly instances = new Map<number, GpuTopLevelInstance>();
+    /** Slots the host marks static (the snapshot's `static`); none until one is marked. */
+    private statics: Set<number> | null = null;
 
     constructor(
         private readonly device: GPUDevice,
@@ -91,9 +93,11 @@ export class HostInstanceTable {
         });
     }
 
-    /** The host's own write of one instance (added, moved, hidden...), or its removal (`null`). */
-    write(slot: number, instance: GpuTopLevelInstance | null): void {
+    /** The host's own write of one instance (added, moved, hidden...), or its removal (`null`). `isStatic` marks it static in the snapshot. */
+    write(slot: number, instance: GpuTopLevelInstance | null, isStatic = false): void {
         if (slot >= this.capacity) throw new RangeError(`the host table holds ${this.capacity} instances`);
+        if (isStatic && instance) (this.statics ??= new Set()).add(slot);
+        else this.statics?.delete(slot);
         const entry = TOP_LEVEL_INSTANCE_ENTRY_WORD;
         const transform = this.transformWords.subarray(slot * TRANSFORM_WORDS, (slot + 1) * TRANSFORM_WORDS);
         const inverse = this.inverseWords.subarray(slot * INVERSE_WORDS, (slot + 1) * INVERSE_WORDS);
@@ -128,6 +132,7 @@ export class HostInstanceTable {
             objectToWorld,
             flags,
             instanceIndices: Uint32Array.from(slots, (slot) => this.transformWords[slot * TRANSFORM_WORDS + 13]),
+            ...(this.statics ? { static: Uint8Array.from(slots, (slot) => (this.statics!.has(slot) ? 1 : 0)) } : {}),
         };
     }
 

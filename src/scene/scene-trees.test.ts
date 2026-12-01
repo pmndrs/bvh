@@ -318,10 +318,10 @@ describe('SceneTrees', () => {
         expect(scene.timeline.firstTreesMs).not.toBeNull();
         expect(scene.timeline.tinybvhTreesMs).not.toBeNull();
 
-        // Merged instances never move, hide or go.
-        expect(() => scene.setTransform(0, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1])).toThrow(/merged static instance/);
-        expect(() => scene.setInstance(0, { visible: false })).toThrow(/merged/);
-        expect(() => scene.removeInstance(0)).toThrow(/merged/);
+        // Merged instances stay merged until they move, hide or go (then they leave their group: before 2026-12 those
+        // calls threw; scene-trees-merged-leave.test.ts checks the leaving). A setInstance that changes nothing keeps it.
+        scene.setInstance(0, { visible: true, material: instances[0].material ?? null });
+        expect(scene.instanceStatus(0)).toEqual({ mergedInto: 0, leaving: null });
         // A GPU tree's outputs are freed one update after its copy.
         frame();
         expect(scene.memory.gpuBuildOutputs).toBe(0);
@@ -508,13 +508,23 @@ describe('SceneTrees', () => {
         expect(plain.scene.deformingCounts.posesSkipped).toBe(1);
         plain.scene.dispose();
     });
-    it('throws when a merged-away mesh gets a new instance', async () => {
+    it('a merged-away mesh that gets a new instance builds a tree of its own (before 2026-12, a throw); the merged one stays merged', async () => {
         const { scene, frame } = await setUp({ stand: false, mergeStaticInstances: true });
-        const { meshes } = addAll(scene, ...(({ geometries, instances }) => [geometries, instances] as const)(sceneOf(3)));
+        const { geometries, instances, rays } = sceneOf(3);
+        const { meshes } = addAll(scene, geometries, instances);
         frame();
         expect(scene.meshStatus(meshes[0]).mergedInto).toBe(0);
-        expect(() => scene.addInstance({ mesh: meshes[0], objectToWorld: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] })).toThrow(new RegExp(`mesh ${meshes[0]} was merged away.*add the mesh again`));
-        expect(scene.counts.instances).toBe(3);
+        const extra: Instance = { mesh: meshes[0], meshIndex: 0, instanceIndex: 300, objectToWorld: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] };
+        scene.addInstance(extra);
+        expect(scene.counts.instances).toBe(4);
+        expect(scene.meshStatus(meshes[0]).mergedInto).toBeNull();
+        expect(scene.instanceStatus(0).mergedInto).toBe(0);
+        frame();
+        await scene.whenBuilt();
+        frame();
+        expect(scene.meshStatus(meshes[0]).builtBy).toBe('tinybvh');
+        expect(scene.counts).toMatchObject({ mergedGroups: 1, mergedInstances: 3 });
+        expect(disagreements(readScene(scene), await reference(geometries, [...instances, extra]), rays)).toEqual([]);
         scene.dispose();
     });
 
