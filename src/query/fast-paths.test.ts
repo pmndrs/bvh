@@ -30,6 +30,7 @@ import {
     packedBoxIntersectsTriangle,
     packOrientedBox,
     PACKED_ORIENTED_BOX_FLOATS,
+    sphereIntersectsBox,
     triangleClosestPointToPoint,
     type BvhBox3Like,
     type BvhVector3Like,
@@ -276,6 +277,92 @@ describe('intersectsBox, flat', () => {
             if (i % 7 === 1) node.max.y = lo[1];
             expect(alignedPackedBoxIntersectsBox(packed, node.min.x, node.min.y, node.min.z, node.max.x, node.max.y, node.max.z), `#${i}`).toBe(orientedBoxIntersectsBox(obb, node));
         }
+    });
+});
+
+describe('intersectsSphere, flat', () => {
+    /** The intersectsSphere this replaced: a shapecast with the sphere's box and triangle tests. */
+    const reference = (tree: CpuMeshBvh, sphere: { center: BvhVector3Like; radius: number }): boolean =>
+        tree.shapecast({ intersectsBounds: (bounds) => sphereIntersectsBox(sphere, bounds), intersectsTriangle: (triangle) => triangle.intersectsSphere(sphere) });
+
+    it('gives the shapecast answer: touching, zero, negative, NaN and infinite spheres, degenerate triangles, either node format', () => {
+        const random = createRandom(17);
+        const meshes: [string, MeshInput][] = [
+            ['grid', tessellatedQuad(12, 3)],
+            ['degenerates', soupWithDegenerates(random, 400)],
+            ['soup', randomTriangleSoup(random, 600, 5, 1)],
+        ];
+        let hits = 0;
+        let total = 0;
+        for (const [name, mesh, tree] of withLbvhTwins(meshes)) {
+            const packed = new CpuMeshBvh({ ...tree.layout, nodes: tree.layout.nodes.slice(0), triangles: tree.layout.triangles.slice(0), parents: tree.layout.parents.slice() }, { source: mesh, nodeFormat: 'quantized' });
+            const spheres: { center: BvhVector3Like; radius: number }[] = [];
+            for (const query of queryBoxes(random, mesh, 600)) {
+                const center = { x: (query.min.x + query.max.x) / 2, y: (query.min.y + query.max.y) / 2, z: (query.min.z + query.max.z) / 2 };
+                spheres.push({ center, radius: Math.abs(query.max.x - query.min.x) / 2 });
+            }
+            // On a vertex with no radius, just reaching one, and the values a test must not trip on.
+            const at = (vertex: number) => ({ x: mesh.positions[vertex * 3], y: mesh.positions[vertex * 3 + 1], z: mesh.positions[vertex * 3 + 2] });
+            for (let i = 0; i < 40; i++) {
+                const vertex = at(Math.floor(random() * (mesh.positions.length / 3)));
+                spheres.push({ center: vertex, radius: 0 }, { center: { x: vertex.x + 0.25, y: vertex.y, z: vertex.z }, radius: 0.25 }, { center: { x: vertex.x, y: vertex.y + 0.5, z: vertex.z }, radius: 0.5 });
+            }
+            spheres.push({ center: at(0), radius: -1 }, { center: at(0), radius: NaN }, { center: at(0), radius: Infinity }, { center: { x: NaN, y: 0, z: 0 }, radius: 1 }, { center: { x: Infinity, y: 0, z: 0 }, radius: 1 });
+            for (const [i, sphere] of spheres.entries()) {
+                const expected = reference(tree, sphere);
+                expect(tree.intersectsSphere(sphere), `${name} #${i}`).toBe(expected);
+                expect(packed.intersectsSphere(sphere), `${name} #${i}, quantized`).toBe(expected);
+                hits += expected ? 1 : 0;
+                total++;
+            }
+        }
+        expect(hits).toBeGreaterThan(total * 0.2);
+        expect(hits).toBeLessThan(total * 0.9);
+    });
+
+    it('tests every triangle of a one-leaf tree without a box test, as the shapecast does', () => {
+        const mesh = { positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]) };
+        for (const nodeFormat of ['f32', 'quantized'] as const) {
+            const tree = CpuMeshBvh.build(mesh, builder, { nodeFormat });
+            for (const sphere of [{ center: { x: 0.2, y: 0.2, z: 0.5 }, radius: 0.5 }, { center: { x: 0.2, y: 0.2, z: 0.5 }, radius: 0.4 }, { center: { x: 5, y: 5, z: 5 }, radius: 1 }, { center: { x: NaN, y: 0, z: 0 }, radius: 1 }]) {
+                expect(tree.intersectsSphere(sphere)).toBe(reference(tree, sphere));
+            }
+        }
+    });
+});
+
+describe('raycastFirst, direct', () => {
+    it("is raycast's first hit, field for field, for every side and window, and null where raycast is empty", () => {
+        const random = createRandom(23);
+        const mesh = randomTriangleSoup(random, 500, 4, 1.2);
+        let hits = 0;
+        for (const nodeFormat of ['f32', 'quantized'] as const) {
+            const tree = CpuMeshBvh.build(mesh, builder, { corners: 'positions', nodeFormat });
+            for (let i = 0; i < 400; i++) {
+                const origin: [number, number, number] = [(random() - 0.5) * 12, (random() - 0.5) * 12, (random() - 0.5) * 12];
+                const scale = i % 7 === 0 ? 3 : 1;
+                const direction: [number, number, number] = [(random() - 0.5) * scale, (random() - 0.5) * scale, (random() - 0.5) * scale];
+                const ray = i % 2 ? { origin, direction } : { origin: { x: origin[0], y: origin[1], z: origin[2] }, direction: { x: direction[0], y: direction[1], z: direction[2] } };
+                for (const args of [[], [0], [1], [2], [7], [{ side: 2 }], [{ side: 2, near: 1, far: 5 }], [2, 2, 6], [{ side: 2, near: 9 }, undefined, 3]] as const) {
+                    const all = tree.raycast(ray, ...(args as [])) as unknown[];
+                    const first = tree.raycastFirst(ray, ...(args as []));
+                    expect(first, `${nodeFormat} ray ${i} ${JSON.stringify(args)}`).toEqual(all[0] ?? null);
+                    if (first) hits++;
+                }
+            }
+            expect(tree.raycastFirst({ origin: [0, 0, 0], direction: [0, 0, 0] })).toBeNull();
+            // From inside an acceptance test the walk is busy: the first hit still comes back the same.
+            const probe = { origin: [0.1, -9, 0.2] as [number, number, number], direction: [0, 1, 0] as [number, number, number] };
+            const want = tree.raycastFirst(probe, 2);
+            let asked = 0;
+            tree.intersectRay(probe.origin, probe.direction, 0, Infinity, false, () => {
+                asked++;
+                expect(tree.raycastFirst(probe, 2)).toEqual(want);
+                return true;
+            });
+            expect(asked).toBeGreaterThan(0);
+        }
+        expect(hits).toBeGreaterThan(500);
     });
 });
 

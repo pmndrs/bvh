@@ -184,7 +184,7 @@ import {
     transformBoxArray,
     BvhMatrix4,
     OrientedBox,
-    sphereIntersectsBox,
+    sphereIntersectsTriangle,
     triangleDistanceToTriangle,
     triangleIntersectsTriangle,
     transformPoint,
@@ -212,6 +212,8 @@ const CORNER_SCRATCH = new Int32Array(3);
 /** The query point (0-2), the point found on a triangle (3-5) and its sliver flag (6): {@link closestOnTriangle}'s numbers. */
 const CLOSEST_NEAR = new Float64Array(7);
 const CLOSEST_BEST = new BvhVector3();
+/** intersectsSphere's triangle: only its corners are read. */
+const SPHERE_QUERY_TRIANGLE = new ExtendedTriangle();
 const BOX_QUERY_OBB = new OrientedBox();
 const BOX_QUERY_PACKED = new Float64Array(PACKED_ORIENTED_BOX_FLOATS);
 const BOX_QUERY_NODE_BOX = new BvhBox3();
@@ -826,8 +828,33 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
     }
 
     /** The closest hit, or null. Arguments as {@link raycast}. */
-    raycastFirst(ray: BvhRayLike, sideOrOptions?: number | BvhRaycastOptions, near?: number, far?: number): Hit | null {
-        return this.cast(ray, sideOrOptions, near, far, true)[0] ?? null;
+    raycastFirst(ray: BvhRayLike, sideOrOptions?: number | BvhRaycastOptions, nearArgument?: number, farArgument?: number): Hit | null {
+        // cast() for one hit, without its hit list: the walk's answer goes straight into the hit.
+        const options: BvhRaycastOptions = typeof sideOrOptions === 'number' ? RAYCAST_SIDE_OPTIONS[sideOrOptions] ?? { side: sideOrOptions } : (sideOrOptions ?? NO_RAYCAST_OPTIONS);
+        const side = options.side ?? BVH_FRONT_SIDE;
+        const near = nearArgument ?? options.near ?? 0;
+        const far = farArgument ?? options.far ?? Infinity;
+        const origin = readVec3(ray.origin);
+        const direction = readVec3(ray.direction);
+        const length = Math.hypot(direction[0], direction[1], direction[2]);
+        if (!(length > 0)) return null;
+        if (side !== BVH_FRONT_SIDE && side !== BVH_BACK_SIDE && side !== BVH_DOUBLE_SIDE) return null;
+        const tMin = Math.max(0, near) / length;
+        const tMax = far / length;
+        const walk = this.walk;
+        const hit = FIRST_HIT;
+        if (walk && !this.walkBusy) {
+            // No user code runs in here (no acceptance test), so the walk needs no busy mark.
+            if (!walk.trace(origin[0], origin[1], origin[2], direction[0], direction[1], direction[2], tMin, tMax, side, null, null)) return null;
+            hit.t = walk.hitT;
+            hit.triangle = walk.hitTriangle;
+            hit.u = walk.hitU;
+            hit.v = walk.hitV;
+            hit.frontFace = walk.hitFrontFace;
+            return this.createHit(hit, { origin, direction });
+        }
+        const found = this.intersectRay(origin, direction, tMin, tMax, true, null, side);
+        return found.length > 0 ? this.createHit(found[0], { origin, direction }) : null;
     }
 
     /**
@@ -1279,10 +1306,80 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
 
     /** Whether any triangle touches the sphere (three-mesh-bvh's `intersectsSphere`). A three `Sphere` passes. */
     intersectsSphere(sphere: BvhSphereLike): boolean {
-        return this.coreShapecast({
-            intersectsBounds: (bounds) => sphereIntersectsBox(sphere, bounds),
-            intersectsTriangle: (triangle) => triangle.intersectsSphere(sphere),
-        });
+        // The shapecast `{ intersectsBounds: sphereIntersectsBox, intersectsTriangle: triangle.intersectsSphere }`,
+        // flattened as intersectsBox is (it runs no user code): the same box and triangle tests on the same numbers,
+        // so the same answer, without a callback and a box object per node.
+        const view = this.view;
+        const { words, floats, quantized, grid } = view;
+        let root = 0;
+        while (!hasRightChild(view, root)) {
+            const count = slotCount(view, root * 2);
+            // A one-leaf tree: its triangles are tested without a box test, as traverse reports the root leaf.
+            if (count > 0) return this.sphereMeetsRange(sphere, slotIndex(view, root * 2), count);
+            root = slotIndex(view, root * 2);
+        }
+        const center = sphere.center;
+        const cx = center.x, cy = center.y, cz = center.z;
+        const radiusSq = sphere.radius * sphere.radius;
+        const stack = this.walkSlots();
+        let top = 0;
+        stack[top++] = root * 2 + 1;
+        stack[top++] = root * 2;
+        while (top > 0) {
+            const slot = stack[--top];
+            const node = slot >> 1;
+            const side = slot & 1;
+            let minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number;
+            let index: number;
+            let count: number;
+            if (quantized) {
+                const word = (node + 1) * QUANTIZED_WORDS + side * 4;
+                const x = words[word], y = words[word + 1], z = words[word + 2];
+                minX = grid[0] + (x & 0xffff) * grid[3];
+                maxX = grid[0] + (x >>> 16) * grid[3];
+                minY = grid[1] + (y & 0xffff) * grid[4];
+                maxY = grid[1] + (y >>> 16) * grid[4];
+                minZ = grid[2] + (z & 0xffff) * grid[5];
+                maxZ = grid[2] + (z >>> 16) * grid[5];
+                const reference = words[word + 3];
+                index = reference & REFERENCE_INDEX_MASK;
+                count = reference >>> REFERENCE_COUNT_SHIFT;
+            } else {
+                const boxWord = node * GPU_LAYOUT_NODE_WORDS + side * GPU_LAYOUT_CHILD_STRIDE_WORDS;
+                minX = floats[boxWord];
+                minY = floats[boxWord + 1];
+                minZ = floats[boxWord + 2];
+                maxX = floats[boxWord + 4];
+                maxY = floats[boxWord + 5];
+                maxZ = floats[boxWord + 6];
+                const referenceWord = node * GPU_LAYOUT_NODE_WORDS + side * SIDE_REFERENCE_STRIDE;
+                index = words[referenceWord + GPU_LAYOUT_NODE_WORD.leftIndex];
+                count = words[referenceWord + GPU_LAYOUT_NODE_WORD.leftCount];
+            }
+            // sphereIntersectsBox.
+            const dx = Math.max(minX, Math.min(maxX, cx)) - cx;
+            const dy = Math.max(minY, Math.min(maxY, cy)) - cy;
+            const dz = Math.max(minZ, Math.min(maxZ, cz)) - cz;
+            if (!(dx * dx + dy * dy + dz * dz <= radiusSq)) continue;
+            if (count > 0) {
+                if (this.sphereMeetsRange(sphere, index, count)) return true;
+                continue;
+            }
+            if (top + 2 > stack.length) throw walkStackError(stack.length);
+            if (hasRightChild(view, index)) stack[top++] = index * 2 + 1;
+            stack[top++] = index * 2;
+        }
+        return false;
+    }
+
+    /** Whether a sphere meets any triangle at tree positions `offset` to `offset + count - 1` (`sphereIntersectsTriangle`, as the shapecast's triangle test). */
+    private sphereMeetsRange(sphere: BvhSphereLike, offset: number, count: number): boolean {
+        const triangle = SPHERE_QUERY_TRIANGLE;
+        for (let position = offset, end = offset + count; position < end; position++) {
+            this.readTriangleInto(position, triangle);
+            if (sphereIntersectsTriangle(sphere, triangle)) return true;
+        }
+        return false;
     }
 
     /**
@@ -1840,6 +1937,11 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
         return filtered ? createCpuTracer(scene, { ...indexed, triangleFilter: (candidate) => this.passes(candidate), filterEveryTriangle: true }) : createCpuTracer(scene, indexed);
     }
 }
+
+/** {@link CpuMeshBvh.raycastFirst}'s options for a bare side or none, made once, and the walk hit it hands `createHit` (read there, not kept). */
+const RAYCAST_SIDE_OPTIONS: readonly BvhRaycastOptions[] = [{ side: 0 }, { side: 1 }, { side: 2 }];
+const NO_RAYCAST_OPTIONS: BvhRaycastOptions = {};
+const FIRST_HIT: { t: number; triangle: number; u: number; v: number; frontFace: boolean } = { t: 0, triangle: 0, u: 0, v: 0, frontFace: false };
 
 /** The walk's per-trace options for each side, made once (`side` indexes it: three's values). */
 const SIDE_TRACE_OPTIONS: readonly CpuTraceOptions[] = [{ side: CPU_TRACE_FRONT_SIDE }, { side: CPU_TRACE_BACK_SIDE }, { side: CPU_TRACE_DOUBLE_SIDE }];
