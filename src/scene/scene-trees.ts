@@ -52,8 +52,10 @@
  *   at a time, and rays see the instance where it merged until the update
  *   that places that version, which also traces the instance on its own (its
  *   merged-away mesh's tree is in by then, and the top level's shape holds
- *   its record): never twice, never missing. A group every member leaves
- *   goes, in that update.
+ *   its record): never twice (missing only if its own mesh's builds fail,
+ *   as any instance of such a mesh). A version that gets no tree is tried
+ *   once more; then the group keeps its placed version until another of its
+ *   instances leaves. A group every member leaves goes, in that update.
  * - **The app's own instance table** (`instanceSource`, pmndrs/bvh#10): the
  *   GPU top level's gather reads every instance from the app's GPU table
  *   through WGSL the app gives (`GpuTopLevelInstanceSource`), so a moved
@@ -239,6 +241,8 @@ const INITIAL_NODES = 1024;
  * it climbs, and a mask keeps at most 3 groups per tier.
  */
 export const MERGED_GROUP_FAN_IN = 4;
+/** Attempts at a merged group's next version before it keeps its placed version (until another of its instances leaves). */
+const MAX_REGROUP_ATTEMPTS = 2;
 const GROUP_FAN_IN = MERGED_GROUP_FAN_IN;
 /** A mesh handle's box in the top level's shape builds once its mesh is gone: as before any was set. */
 const EMPTY_MESH_BOUNDS: readonly number[] = [0, 0, 0, 0, 0, 0];
@@ -657,6 +661,11 @@ export interface SceneTreeCounts {
     readonly regroups: number;
     /** Combinations placed: groups combined into one (statics that arrived after the first update; see `MERGED_GROUP_FAN_IN`). */
     readonly groupsCombined: number;
+    /**
+     * Merged groups' next versions that got no tree (the GPU refused them and tinybvh failed or gave one too deep). Each
+     * is tried once more; then the group keeps its placed version until another of its instances leaves.
+     */
+    readonly regroupsFailed: number;
     readonly onGpuTrees: number;
     readonly onTinybvhTrees: number;
     /** Meshes on a tree the app placed ({@link SceneTrees.placeTree}). */
@@ -952,6 +961,9 @@ interface MergedGroup {
     replaces: number[];
     /** The combination in flight that will take this group's place, or null. */
     replacedBy: number | null;
+    /** The generation of its mesh whose version got no tree (seen once), and the failed attempts since its last placed tree or leave. */
+    failedGeneration: number;
+    attempts: number;
 }
 
 /** An instance merged into a group (or waiting for its group's first tree), by key: its instance handle, or a source slot. */
@@ -1256,6 +1268,7 @@ export class SceneTrees {
     private unmerged = 0;
     private regroups = 0;
     private combined = 0;
+    private regroupsFailed = 0;
     /** Groups a combination placed in this update took the place of: removed after the placements. */
     private replacedGroups: MergedGroup[] = [];
     private sourceChangeWarned = false;
@@ -1985,6 +1998,7 @@ export class SceneTrees {
             unmerged: this.unmerged,
             regroups: this.regroups,
             groupsCombined: this.combined,
+            regroupsFailed: this.regroupsFailed,
             onGpuTrees,
             onTinybvhTrees,
             onAppTrees,
@@ -2030,13 +2044,21 @@ export class SceneTrees {
         return [...this.groups.keys()];
     }
 
-    /** A merged group's tree, by group number ({@link mergedGroups}; the first update's are 0 to `counts.mergedGroups - 1`). */
-    groupStatus(group: number): SceneMeshStatus & { readonly sourceInstances: readonly number[] } {
+    /**
+     * A merged group's tree, by group number ({@link mergedGroups}). Numbers
+     * are never reused, so they have gaps once groups are combined or go: the
+     * first update's are 0 to `counts.mergedGroups - 1` until then.
+     * `nextVersionFailed`: its next version got no tree in either attempt, so
+     * rays see the group as it was (its leaving instances where they merged)
+     * until another of its instances leaves.
+     */
+    groupStatus(group: number): SceneMeshStatus & { readonly sourceInstances: readonly number[]; readonly nextVersionFailed: boolean } {
         const entry = this.groups.get(group);
         if (!entry) throw new RangeError(`SceneTrees.groupStatus: no merged group ${group}`);
         const state = this.meshes.get(groupKey(group))!;
         const version = entry.placed ?? state.merge!;
-        return { ...this.statusOf(state), sourceInstances: version.merge.sources.map((source) => source.instanceIndex) };
+        const nextVersionFailed = entry.attempts >= MAX_REGROUP_ATTEMPTS && this.versionFailed(entry, state);
+        return { ...this.statusOf(state), sourceInstances: version.merge.sources.map((source) => source.instanceIndex), nextVersionFailed };
     }
 
     private statusOf(state: MeshSlot): SceneMeshStatus {
@@ -2676,7 +2698,7 @@ export class SceneTrees {
     private newGroup(version: GroupVersion, replaces: number[] = []): MergedGroup {
         const id = this.nextGroup++;
         const key = groupKey(id);
-        const group: MergedGroup = { id, tableSlot: this.meshSlots.take(), instanceSlot: this.instanceSlots.take(), mask: version.merge.mask, placed: null, dissolving: false, replaces, replacedBy: null };
+        const group: MergedGroup = { id, tableSlot: this.meshSlots.take(), instanceSlot: this.instanceSlots.take(), mask: version.merge.mask, placed: null, dissolving: false, replaces, replacedBy: null, failedGeneration: 0, attempts: 0 };
         this.groups.set(id, group);
         this.groupRecords.set(group.instanceSlot, id);
         const state = this.newMeshSlot(key, id, version.merge.geometry, version.merge.sourceInstances.length);
@@ -2763,6 +2785,10 @@ export class SceneTrees {
             member.leaveMesh = mesh;
             this.unmergeAway(mesh);
         }
+        const group = this.groups.get(member.group);
+        // A new leave: a group that gave up on its next version tries again.
+        if (group) group.attempts = Math.min(group.attempts, MAX_REGROUP_ATTEMPTS - 1);
+        this.regroupAsked.add(member.group);
         if (member.leaving === reason) return;
         member.leaving = reason;
         // A combination that would take its group in is dropped: the group's own next version goes first.
@@ -2794,6 +2820,31 @@ export class SceneTrees {
         return members;
     }
 
+    /** A group's current version (not its first) got no tree, and none is coming: its builds were refused or failed. */
+    private versionFailed(group: MergedGroup, state: MeshSlot): boolean {
+        if (group.placed === null || this.hasCurrentTree(state) || group.placed === state.merge) return false;
+        return state.gpu !== 'building' && state.tinybvh !== 'building' && !this.treeComing(state);
+    }
+
+    /**
+     * Groups whose next version just failed (seen once per generation): counted,
+     * reported once per group through `warn`, and asked to start again (at most
+     * {@link MAX_REGROUP_ATTEMPTS} attempts in all; then the group keeps its
+     * placed version, and rays see its members where they merged, the leaving
+     * ones included, until another of its instances leaves).
+     */
+    private noteFailedVersions(): void {
+        for (const group of this.groups.values()) {
+            const state = this.meshes.get(groupKey(group.id));
+            if (!state || state.generation === group.failedGeneration || !this.versionFailed(group, state)) continue;
+            group.failedGeneration = state.generation;
+            group.attempts++;
+            this.regroupsFailed++;
+            if (group.attempts === 1) this.warn(`@pmndrs/bvh: SceneTrees: merged group ${group.id}'s next version got no tree (${state.fallbackReason ?? 'its builds failed'}); it is tried once more, and rays see the group as it was meanwhile`);
+            this.regroupAsked.add(group.id);
+        }
+    }
+
     /**
      * Starts the next version of each group with members leaving whose current
      * version is placed: the kept sources' world-space geometry, sliced bit
@@ -2807,6 +2858,7 @@ export class SceneTrees {
      */
     private startRegroups(): unknown {
         let failure: unknown = null;
+        this.noteFailedVersions();
         for (const id of [...this.regroupAsked]) {
             const group = this.groups.get(id);
             const state = group && this.meshes.get(groupKey(id));
@@ -2814,13 +2866,19 @@ export class SceneTrees {
                 this.regroupAsked.delete(id);
                 continue;
             }
-            // The version building (or waiting to be placed) goes first.
-            if (!this.hasCurrentTree(state)) continue;
+            // The version building (or waiting to be placed) goes first; one that got no tree is tried again (once).
+            const retry = this.versionFailed(group, state);
+            if (!this.hasCurrentTree(state) && !retry) continue;
+            if (retry && group.attempts >= MAX_REGROUP_ATTEMPTS) {
+                // Given up: the group keeps its placed version until another of its instances leaves (leave() asks again).
+                this.regroupAsked.delete(id);
+                continue;
+            }
             try {
                 const version = state.merge!;
                 const stays = version.keys.map((key) => !this.members.get(key)?.leaving);
                 if (!stays.some(Boolean)) group.dissolving = true;
-                else if (!stays.every(Boolean)) {
+                else if (retry || !stays.every(Boolean)) {
                     const kept = new Set(version.merge.sources.filter((_, index) => stays[index]));
                     const merge = combineStaticGroups([{ group: version.merge, keep: (source) => kept.has(source) }])!;
                     this.newGroupVersion(group, state, { merge, keys: version.keys.filter((_, index) => stays[index]) });
@@ -4317,6 +4375,7 @@ export class SceneTrees {
         const keys = new Set(version.keys);
         for (const member of this.membersOf(group.id)) if (!keys.has(member.key)) this.finishLeave(member);
         if (group.placed) this.regroups++;
+        group.attempts = 0;
         if (group.replaces.length > 0) {
             // A combination's switch: its members are its own from now, and the groups it took in go after the placements.
             for (const key of version.keys) {

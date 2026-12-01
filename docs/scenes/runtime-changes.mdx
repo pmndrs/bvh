@@ -56,8 +56,18 @@ console.log(trees.instanceStatus(statue)); // { mergedInto: 0, leaving: 'changed
   it merged, through the group's placed tree, until **the first update in which the group's new tree is placed, the
   mesh has its own tree (or none is coming), and the top level's shape holds the instance's record** (its record goes
   into the top level at once, empty). That update places the group's tree and traces the instance on its own, as it
-  is now: it is never seen twice, nor missing, across the switch. Nothing waits on the frame: until then the update
-  just leaves the group's tree as it is.
+  is now: it is never seen twice across the switch. Nothing waits on the frame: until then the update just leaves the
+  group's tree as it is.
+- **When a build fails.** The package's rules for failed builds hold: a GPU tree that is refused falls back to
+  tinybvh, and a tinybvh build that fails is reported (thrown once from the next update), not retried.
+  - If the instance's own mesh gets no tree, the switch still comes, and the instance has no tree from then on, as
+    any instance of a mesh whose builds failed (it is missing: the only way a leaving instance can be).
+  - If the group's next version gets no tree, it is tried once more, from the same geometry. If that fails too, the
+    group keeps its placed tree: rays keep seeing every member where it merged, the leaving ones (removed ones
+    included) too, never twice. `counts.regroupsFailed` counts the failed versions, `groupStatus(g).nextVersionFailed`
+    says the group gave up, and `warn` reports it once. The next instance that leaves the group starts a new attempt,
+    without every instance that left so far.
+  - A group whose first tree never comes is a mesh whose builds failed: its instances are not traced.
 - **One version at a time.** Instances that leave while a group's next version builds go into the version after it,
   started at the update that places this one. A stream of changes never keeps a group from settling.
 - **A group every member leaves** gets no new tree: it goes in the first update where its members can be traced on

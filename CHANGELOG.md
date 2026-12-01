@@ -24,7 +24,11 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
   the fallback), one version at a time. Rays see the instance where it merged until the first update that has the
   group's new tree, the instance's own mesh tree (a merged-away mesh is built from the geometry it now keeps) and its
   record in the top level's shape; that update places the tree and traces the instance on its own, so it is never
-  seen twice or missing. A group every member leaves goes. A merged-away mesh that gets a new instance builds a tree
+  seen twice. It is missing only when its own mesh's builds fail (then it has no tree, as any instance of a mesh whose
+  builds failed). A group's next version that gets no tree (GPU refused, tinybvh failed or too deep) is tried once
+  more; then the group keeps its placed version, its leaving instances seen where they merged, until another of its
+  instances leaves (`counts.regroupsFailed`, `groupStatus(g).nextVersionFailed`, one `warn`). A group every member
+  leaves goes. A merged-away mesh that gets a new instance builds a tree
   of its own instead of throwing. No opt-out: the throws only ever stopped a call the caller meant (code that needs to
   know uses `instanceStatus`), and nothing in the package relied on them (`/three`'s sync never moves or removes
   merged objects). The cost a wrong `static: true` now has is a rebuild of its group instead of an error.

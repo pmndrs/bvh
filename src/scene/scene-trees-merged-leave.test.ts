@@ -329,6 +329,59 @@ describe('merged static instances leave their groups', () => {
         scene.dispose();
     });
 
+    it("a group's next version that gets no tree: retried once, then the group stays on its placed version (seen where it merged, counted); a later leave tries again", async () => {
+        const { pool, scene, instances, handles, frame } = await ownScene();
+        const warnings: string[] = [];
+        (scene as unknown as { warn: (message: string) => void }).warn = (message) => warnings.push(message);
+        const tryFrame = () => {
+            try {
+                frame();
+            } catch {
+                // A failed tinybvh build is thrown from the next update (the package's rule), after the rest of it ran.
+            }
+        };
+        pool.fails = isGroupGeometry;
+        scene.setTransform(handles[1], moveOf(89));
+        frame();
+        for (let round = 0; round < 4; round++) {
+            await settle();
+            tryFrame();
+        }
+        // Both attempts failed: the group keeps its placed tree, and rays see instance 1 where it merged.
+        expect(scene.counts.regroupsFailed).toBe(2);
+        expect(scene.groupStatus(0).nextVersionFailed).toBe(true);
+        expect(scene.instanceStatus(handles[1]).leaving).toBe('changed');
+        expect(await disagreements(scene, instances)).toEqual([]);
+        expect(warnings.filter((warning) => /merged group 0's next version/.test(warning))).toHaveLength(1);
+        await withinTime(scene.whenBuilt());
+        // Builds work again; instance 2 leaves too: a new attempt, without both.
+        pool.fails = () => false;
+        const moved = instances.map((instance, index) => (index === 1 ? { ...instance, objectToWorld: moveOf(89) } : index === 2 ? { ...instance, objectToWorld: moveOf(90) } : instance));
+        scene.setTransform(handles[2], moved[2].objectToWorld);
+        frame();
+        await scene.whenBuilt();
+        frame();
+        expect(scene.groupStatus(0).nextVersionFailed).toBe(false);
+        expect(scene.counts).toMatchObject({ unmerged: 2, regroups: 1 });
+        expect(await disagreements(scene, moved)).toEqual([]);
+        scene.dispose();
+    });
+
+    it("a leaver whose own mesh's build fails: the switch goes ahead and it has no tree, as any instance of a mesh whose builds failed", async () => {
+        const { pool, scene, instances, handles, frame } = await ownScene();
+        pool.fails = (geometry) => geometry === GEOMETRIES[3];
+        scene.setTransform(handles[3], moveOf(91));
+        frame();
+        await settle();
+        expect(() => frame()).toThrow(/tinybvh/);
+        await scene.whenBuilt();
+        frame();
+        expect(scene.instanceStatus(handles[3]).mergedInto).toBeNull();
+        expect(scene.meshStatus(3).builtBy).toBeNull();
+        expect(await disagreements(scene, instances.slice(0, 3).concat(instances[4]))).toEqual([]);
+        scene.dispose();
+    });
+
     it("GPU top level: the leaving instance's record waits in the shape, emptied; the switch writes it and the group's new tree with no new shape", async () => {
         const { pool, scene, instances, handles, frame } = await ownScene({ topLevel: 'auto' });
         const top = (scene as unknown as { gpuTopLevel: GpuTopLevel }).gpuTopLevel;
