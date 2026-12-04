@@ -5,6 +5,14 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **`BvhSceneRaycaster.update()` refits the scene's top level** when objects only moved, in place of rebuilding it,
+  and rebuilds when the set of objects that can be hit changed or the refitted tree's cost has passed `rebuildAtCost`
+  (default 1.5) times the built one. `topLevelUpdate: 'rebuild'` gives the old behaviour.
+- **`CpuSceneBvh.refitInstances(instances, { rebuildAtCost })` rebuilds once the refitted top level is slow.** Ray time
+  follows the top level's surface-area cost (`CpuSceneBvh.topLevelCost`, `topLevelCost`), so past 1.5 times the built
+  cost it rebuilds and returns `false`; `rebuildAtCost: Infinity` keeps the refit-only behaviour. Apple M5, 10,000
+  objects all moving each frame: 5.8 ms per update against 16.1 ms rebuilding every time, rays within 6% of a fresh
+  tree's; without the rebuilds rays were 3.7 times slower after 120 frames.
 - **`CpuSceneBvh.refitInstances(instances)`**: for instances that only moved, the top level keeps its shape and its
   records and boxes are rewritten in place (three-mesh-bvh's `ObjectBVH.refit`). Apple M5: 3.2 ms against 19.8 ms for
   `setInstances` at 10,000 objects, 70 ms against 269 ms at 100,000. It rebuilds and returns `false` when the set of
