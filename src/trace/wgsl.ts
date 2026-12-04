@@ -510,6 +510,13 @@ fn bvhEdgeFunction(start: vec2f, end: vec2f) -> f32 {
     return select(ordered, -ordered, reversed);
 }
 
+// How far from zero, relative to its two products, a plainly written edge
+// function must be for its sign to be trusted (bvhIntersectWatertight). Its
+// rounding error is at most about 3 * 2^-24 of the products' magnitudes; 2^-20 leaves room.
+const BVH_EDGE_SIGN_MARGIN: f32 = 9.5367431640625e-7;
+// Below this the products may be subnormal, where the error is no longer relative: the ordered form decides.
+const BVH_EDGE_SIGN_FLOOR: f32 = 1.0e-30;
+
 // Woop, Benthin and Wald, "Watertight Ray/Triangle Intersection" (2013).
 // Triangles store three corners. The three edge functions are computed from
 // the same corner bits for both triangles that share an edge, with opposite
@@ -535,9 +542,24 @@ fn bvhIntersectWatertight(triangle: BvhTriangle, setup: BvhRaySetup, tMin: f32, 
     let projectedA = vec2f(ax, ay);
     let projectedB = vec2f(bx, by);
     let projectedC = vec2f(cx, cy);
-    let weight0 = bvhEdgeFunction(projectedB, projectedC);
-    let weight1 = bvhEdgeFunction(projectedC, projectedA);
-    let weight2 = bvhEdgeFunction(projectedA, projectedB);
+    // First the three edge functions written plainly, all at once. However the
+    // compiler rounds or fuses them, each is within a few ulp of its two products
+    // of the exact value, so one that is clearly away from zero has the exact
+    // sign, in this triangle and in the neighbour that shares the edge. Only a
+    // triangle with an edge function too close to zero to trust takes the
+    // ordered form (bvhEdgeFunction), whose bits the two neighbours share. Near
+    // the margin one neighbour may take the plain form and the other the ordered
+    // one: both still have the exact sign there, so they agree.
+    let firstProducts = vec3f(cx, ax, bx) * vec3f(by, cy, ay);
+    let secondProducts = vec3f(cy, ay, by) * vec3f(bx, cx, ax);
+    var weights = firstProducts - secondProducts;
+    // Written as "not all clearly away from zero", so a NaN (products that overflowed) takes the ordered form too.
+    if (!all(abs(weights) > max((abs(firstProducts) + abs(secondProducts)) * BVH_EDGE_SIGN_MARGIN, vec3f(BVH_EDGE_SIGN_FLOOR)))) {
+        weights = vec3f(bvhEdgeFunction(projectedB, projectedC), bvhEdgeFunction(projectedC, projectedA), bvhEdgeFunction(projectedA, projectedB));
+    }
+    let weight0 = weights.x;
+    let weight1 = weights.y;
+    let weight2 = weights.z;
     if ((weight0 < 0.0 || weight1 < 0.0 || weight2 < 0.0) && (weight0 > 0.0 || weight1 > 0.0 || weight2 > 0.0)) {
         return bvhNoTriangleHit();   // the weights disagree in sign: outside the triangle
     }
