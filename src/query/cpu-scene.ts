@@ -25,7 +25,7 @@ import { INSTANCE_RECORD_WORDS, INSTANCE_WORD, INSTANCE_MASK_SHIFT, NODE_WORD, B
 import { BVH_CONTAINED, type BvhTraverseCallbacks } from './cpu-mesh-bvh.ts';
 import { BvhBox3, type BvhBox3Like } from './shapes.ts';
 import { assembleTraceScene, type TraceSceneData, type TraceSceneInstance } from '../trace/scene-assembly.ts';
-import { buildTopLevel, refitTopLevel, type TraceInstance } from '../trace/top-level.ts';
+import { buildTopLevel, refitTopLevel, topLevelCost, type TraceInstance } from '../trace/top-level.ts';
 import type { TraceRay } from '../trace/rays.ts';
 import type { SahBuildOptions } from '../trace/sah-builder.ts';
 
@@ -70,6 +70,24 @@ export interface CpuSceneShapecastCallbacks<Box = BvhBox3Like> {
     boundsTraverseOrder?(box: Box): number;
 }
 
+/** Options of {@link CpuSceneBvh.refitInstances}. */
+export interface CpuSceneRefitOptions {
+    /**
+     * Rebuild when the refitted top level's cost ({@link CpuSceneBvh.topLevelCost})
+     * passes this many times its cost when last built. Default
+     * {@link DEFAULT_REBUILD_AT_COST}; `Infinity` never rebuilds for cost.
+     */
+    readonly rebuildAtCost?: number;
+}
+
+/**
+ * The default of {@link CpuSceneRefitOptions.rebuildAtCost}. Ray time follows
+ * the cost (10,000 moving objects, M5: cost 1.7x, rays 1.7x slower; 4.4x,
+ * 4.5x), a refit takes a sixth of a rebuild, so this bounds the slowdown at
+ * 1.5x and still refits most updates.
+ */
+export const DEFAULT_REBUILD_AT_COST = 1.5;
+
 /** `[a, b, c, d]` per plane with `a*x + b*y + c*z + d >= 0` inside, as three's `Plane` (normal, constant). Any number of planes. */
 export type CpuFrustumPlanes = ArrayLike<number>;
 
@@ -103,6 +121,8 @@ export class CpuSceneBvh {
     private collect: CpuSceneHit[] | null = null;
     /** The top level's record order names positions in the caller's instance array (so {@link refitInstances} can use it). */
     private refittable: boolean;
+    /** {@link topLevelCost} when the top level was last built. */
+    private builtCost: number;
 
     /**
      * Places `meshes` (any builder's trees, records) and `instances` in one
@@ -119,6 +139,7 @@ export class CpuSceneBvh {
         this.tracer = this.makeTracer();
         // The first top level's record order names the caller's instances unless statics were merged into groups.
         this.refittable = (this.current.mergedGroups?.length ?? 0) === 0;
+        this.builtCost = topLevelCost(this.current.topLevel);
     }
 
     /** Builds each mesh with `build` (tinybvh's `buildMeshBvhWithTinyBvh`, say) and places the instances. */
@@ -143,6 +164,16 @@ export class CpuSceneBvh {
         this.view = viewOf(this.current);
         this.tracer = this.makeTracer();
         this.refittable = true;
+        this.builtCost = topLevelCost(topLevel);
+    }
+
+    /**
+     * What a walk over the top level costs by surface area (`topLevelCost`):
+     * it grows as {@link refitInstances} keeps a shape the instances have
+     * moved away from, and ray and culling times grow with it.
+     */
+    get topLevelCost(): number {
+        return topLevelCost(this.current.topLevel);
     }
 
     /**
@@ -153,12 +184,16 @@ export class CpuSceneBvh {
      * from, in the same order, with new transforms, masks or materials. If
      * the instances that can be hit changed (one hidden, shown, added,
      * removed, or no longer invertible) it rebuilds instead and returns
-     * false. Queries answer exactly as after a rebuild; after large moves the
-     * boxes overlap more and walks slow down, so call {@link setInstances}
-     * then.
+     * false. Queries answer exactly as after a rebuild. As instances move
+     * away from the ones they were grouped with the boxes overlap more and
+     * walks slow down, so when the cost passes `rebuildAtCost` times the
+     * built one it rebuilds too (and returns false).
      */
-    refitInstances(instances: readonly TraceSceneInstance[]): boolean {
-        if (this.refittable && refitTopLevel(this.current.topLevel, this.placed(instances, 'refitInstances'))) return true;
+    refitInstances(instances: readonly TraceSceneInstance[], options: CpuSceneRefitOptions = {}): boolean {
+        if (this.refittable && refitTopLevel(this.current.topLevel, this.placed(instances, 'refitInstances'))) {
+            const limit = options.rebuildAtCost ?? DEFAULT_REBUILD_AT_COST;
+            if (limit === Infinity || !(this.builtCost > 0) || topLevelCost(this.current.topLevel) <= this.builtCost * limit) return true;
+        }
         this.setInstances(instances);
         return false;
     }

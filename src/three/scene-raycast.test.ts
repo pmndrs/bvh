@@ -172,6 +172,44 @@ describe('raycastScene', () => {
         expect(edgeOnly).toBeLessThan(total * 0.002);
     });
 
+    it('update() refits the top level in place for moved objects, rebuilds past rebuildAtCost, and always rebuilds with topLevelUpdate: rebuild', () => {
+        const hitsOf = (picker: BvhSceneRaycaster, root: Parameters<Raycaster['intersectObject']>[0], seed: number): number => {
+            const random = createRandom(seed);
+            const raycaster = new Raycaster();
+            const problems: string[] = [];
+            let total = 0;
+            for (let r = 0; r < 400; r++) {
+                randomRay(random, raycaster);
+                const expected = raycaster.intersectObject(root, true);
+                total += expected.length;
+                compare(expected, raycastScene(picker, raycaster), problems, `ray ${r}`);
+            }
+            expect(problems.slice(0, 5)).toEqual([]);
+            return total;
+        };
+        for (const topLevelUpdate of ['refit', 'rebuild'] as const) {
+            const { root, movers } = testScene(5);
+            const picker = new BvhSceneRaycaster(root, { topLevelUpdate });
+            const built = picker.cpuScene!.scene.topLevel.buffer;
+            for (const mover of movers) mover.position.x += 0.02;
+            root.updateMatrixWorld(true);
+            expect(picker.update()).toBe(false);
+            expect(picker.cpuScene!.scene.topLevel.buffer === built, topLevelUpdate).toBe(topLevelUpdate === 'refit');
+            expect(hitsOf(picker, root, 6)).toBeGreaterThan(200);
+            hitsOf(picker, root, 7);
+        }
+        // rebuildAtCost reaches the core: a limit any tree is over rebuilds on the first update.
+        const { root, movers } = testScene(5);
+        const picker = new BvhSceneRaycaster(root, { rebuildAtCost: 1e-9 });
+        const built = picker.cpuScene!.scene.topLevel.buffer;
+        expect(picker.cpuScene!.topLevelCost).toBeGreaterThan(0);
+        for (const mover of movers) mover.position.x += 0.02;
+        root.updateMatrixWorld(true);
+        expect(picker.update()).toBe(false);
+        expect(picker.cpuScene!.scene.topLevel.buffer === built).toBe(false);
+        hitsOf(picker, root, 8);
+    });
+
     it('builds trees for new geometry on update, and skips hidden objects with includeHidden: false', () => {
         const { root } = testScene(7);
         const picker = new BvhSceneRaycaster(root, { includeHidden: false });

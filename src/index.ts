@@ -213,7 +213,7 @@ export {
 
 // three-mesh-bvh's debug functions on a CpuMeshBvh.
 // Scene-level CPU queries (three-mesh-bvh's ObjectBVH): a ray against every instance, frustum and box culling over the top level.
-export { CpuSceneBvh, type CpuFrustumPlanes, type CpuSceneHit, type CpuSceneRaycastOptions, type CpuSceneShapecastCallbacks } from './query/cpu-scene.ts';
+export { CpuSceneBvh, DEFAULT_REBUILD_AT_COST, type CpuFrustumPlanes, type CpuSceneHit, type CpuSceneRaycastOptions, type CpuSceneRefitOptions, type CpuSceneShapecastCallbacks } from './query/cpu-scene.ts';
 export { BVH_PRIMITIVE_INTERSECT_COST, BVH_TRAVERSAL_COST, bvhHelperIndices, bvhHelperPositions, estimateMemoryInBytes, getBVHExtremes, validateBounds, type BvhDebugTree, type BvhExtremes } from './query/debug.ts';
 // Points and line segments as primitives (three-mesh-bvh's PointsBVH and line BVHs), with three's raycast thresholds.
 export {
