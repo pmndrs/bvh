@@ -184,6 +184,7 @@ Figures from `tools/memory-breakdown.ts`, Sponza and Bistro exterior; the RTX 30
 | Option | Default | What it does | Saves on Sponza (Bistro exterior) |
 | --- | --- | --- | --- |
 | `SceneTrees.trim()`, `trimWhenRefined` | **on** with `'adopt'`, off with `'copy'` | packs the node buffer to its trees once nothing is building | **165.5 MiB** settled with `gpuTreeOutputs: 'adopt'` (92.2); 5.3 with `copy` and the default cap (1.4) |
+| `SceneTrees.trimTriangles()` | asked for by the app | packs the triangle buffer to its trees' records once nothing is building | nothing at load (a load lands at its size); after a growth, the room it left: about half the buffer when a small mesh doubled it |
 | `parents: 'refit'` | **`'refit'`** (`'always'` to keep them) | no parents output in the GPU builds, no parents arrays for meshes that don't deform | 3.7 MiB of peak with the default cap, 21.9 uncapped; 11.6 MiB of CPU during the load |
 | `deformingLayouts: 'compact'` | **`'compact'`** (`'full'`) | a deforming mesh keeps its nodes, parents and 4 bytes per triangle for `setPoseCpu`, not its whole tree | 241.0 MiB of CPU if every mesh deformed (118.7); half of each deforming mesh's copy |
 | `refitBoxes: 'shared'` | **`'shared'`** (`'per-mesh'`) | deforming meshes' refits share one box buffer, sized for the largest | 168.7 MiB of GPU if every mesh deformed (83.8) |
@@ -191,7 +192,7 @@ Figures from `tools/memory-breakdown.ts`, Sponza and Bistro exterior; the RTX 30
 | Worker pool `idleTimeoutMs` | **30 s** for the pool a `SceneTrees` makes; `Infinity` for pools you make | ends workers left idle that long | 256 MiB of CPU once the pool is idle (4 workers of 64 MiB) |
 
 Pass the other value to `SceneTrees.create(device, { ... })` to turn one off, or `idleTimeoutMs` in its `workers`
-options (or to `createBvhWorkerPool`). A trim moves trees: `version` changes, so bind groups are made again, and placements read from
+options (or to `createBvhWorkerPool`). A trim moves trees (`trimTriangles` their records): `version` changes, so bind groups are made again, and placements read from
 `meshStatus` before it are stale. `GpuMeshRefit` users can share boxes themselves with `GpuRefitBoxPool`, and keep a
 deforming mesh's CPU copy small with `compactPoseLayout` (which `refitLayoutToPose` takes).
 
