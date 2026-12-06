@@ -115,6 +115,22 @@ export const oursPositionsAdapter: MeshAdapter = {
     },
 };
 
+/**
+ * The positions tree with `nodeFormat: 'quantized'`: 32-byte nodes instead of 64 (an option,
+ * what `/three` would build if it became the default). Every answer is the same; refit costs more.
+ */
+export const oursQuantizedAdapter: MeshAdapter = {
+    ...oursAdapter,
+    id: 'ours-quantized',
+    name: "@pmndrs/bvh (tinybvh, corners: 'positions', nodeFormat: 'quantized')",
+    buildMethod: "CpuMeshBvh.build with corners: 'positions' and nodeFormat: 'quantized': the positions tree with its nodes kept as 32-byte quantized nodes, on this thread",
+    build(geometry) {
+        if (!tinyBvh) throw new Error('oursQuantizedAdapter.prepare() first');
+        const tree = CpuMeshBvh.build({ positions: geometry.positions, indices: geometry.indices }, tinyBvh, { corners: 'positions', nodeFormat: 'quantized' });
+        return wrap(tree, geometry, `${POSITIONS_MEMORY}; the nodes are 32-byte quantized nodes`);
+    },
+};
+
 /** Our other builders' trees on the CPU (the GPU builders' twins), for compare/tree-quality and compare/build. */
 export const oursBuilders: readonly { readonly id: string; readonly name: string; build(geometry: CompareGeometry): GpuLayoutMeshBvh }[] = [
     { id: 'ours-hploc', name: '@pmndrs/bvh H-PLOC (CPU twin of the GPU builder)', build: (geometry) => buildHplocOnCpu({ positions: geometry.positions, indices: geometry.indices }) },

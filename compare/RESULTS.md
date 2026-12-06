@@ -32,7 +32,31 @@ BVH_PAGE_QUERY='scene=sponza&full&nodeFormat=f32' pnpm examples:smoke --filter c
 | Furnished room | 1.25x | 1.12x | 4.00x |
 | Sponza | 1.04x | 1.05x | 2.84x |
 
-**Scene refit** (`CpuSceneBvh.refitInstances`; the compare adapter `ours-refit`), 20 frames in which every object moves, median update: 3.18 ms at 10,000 objects (our rebuild 19.8, `ObjectBVH` 9.57, bvh.js 25.6) and 69.7 ms at 100,000 (269, 125, 768). Frustum, box and ray answers after the motion agree with the rebuilt tree. Query rates on the refitted tree after long motion are not measured.
+**Scene refit** (`CpuSceneBvh.refitInstances`; the compare adapter `ours-refit`), 20 frames in which every object moves, median update: 3.18 ms at 10,000 objects (our rebuild 19.8, `ObjectBVH` 9.57, bvh.js 25.6) and 69.7 ms at 100,000 (269, 125, 768). Frustum, box and ray answers after the motion agree with the rebuilt tree. Measured 2026-12-04 (M5, one process, the refitted tree against one rebuilt at the same frame): ray time follows the top level's surface-area cost over its cost when built.
+
+| Frames of motion (10,000 objects) | Cost over built | Ray time over a rebuilt tree's | Frustum time |
+| ---: | ---: | ---: | ---: |
+| 1 | 1.13 | 1.09 | 1.08 |
+| 5 | 1.37 | 1.36 | 1.30 |
+| 10 | 1.71 | 1.69 | 1.45 |
+| 20 | 2.21 | 2.17 | 1.62 |
+| 80 | 4.43 | 4.53 | 2.53 |
+| 320 | 8.53 | 10.28 | 3.81 |
+
+So `refitInstances` rebuilds once the cost passes `rebuildAtCost` times the built one (default 1.5; the `ours-refit` adapter passes `Infinity`, the refit alone). Over 120 frames, mean update and ray time against rebuilding every frame:
+
+| Objects | `rebuildAtCost` | Update | Rebuilding every frame | Rebuilds in 120 | Ray time |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 1.25 | 9.96 ms | 16.3 ms | 59 | 0.99x |
+| 10,000 | 1.5 | 5.81 ms | 16.1 ms | 28 | 1.06x |
+| 10,000 | 2 | 3.68 ms | 16.6 ms | 11 | 1.33x |
+| 10,000 | Infinity | 1.83 ms | 15.9 ms | 0 | 3.67x |
+| 100,000 | 1.25 | 245 ms | 216 ms | 120 | 1.00x |
+| 100,000 | 1.5 | 149 ms | 212 ms | 59 | 1.24x |
+| 100,000 | 2 | 102 ms | 220 ms | 29 | 1.00x |
+| 100,000 | Infinity | 45.1 ms | 215 ms | 0 | 9.08x |
+
+The motion is the suite's: every object moves up to 1% of the scene's extent per frame, a hard case. Ray time is sampled every fourth frame, so it depends on where the rebuilds fall (the 100,000-object row at 2 happened to sample just after rebuilds). One run each; the i9 is not measured.
 
 None of this has run on the i9 or in Chrome.
 

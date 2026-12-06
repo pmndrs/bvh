@@ -213,7 +213,7 @@ export async function sceneRaycast(scene: Object3D, camera: Camera, raycaster: R
 
     // After objects move, show, hide, or come and go:
     scene.updateMatrixWorld();
-    picker.update(); // the top level only, unless meshes changed
+    picker.update(); // refits the top level, unless meshes changed
 
     const frustum = new Frustum().setFromProjectionMatrix(new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
     const seen = picker.intersectsFrustum(frustum, camera.layers); // [{ object, instanceId, group }]

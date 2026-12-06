@@ -300,6 +300,49 @@ export function buildTopLevel(instances: readonly TraceInstance[], options: Part
 }
 
 /**
+ * What a walk over the top level costs, by surface area: each child box's area
+ * over the root's, times the instances behind it for a leaf, summed. A number
+ * to compare with the same top level's earlier value: {@link refitTopLevel}
+ * keeps the shape, so the cost grows as instances move apart from the ones
+ * they were grouped with, and a rebuild brings it back down. 0 for an empty
+ * top level or one with no extent.
+ */
+export function topLevelCost(topLevel: TopLevelBvh): number {
+    const { instanceCount, nodeCount } = topLevel;
+    if (instanceCount === 0 || nodeCount === 0) return 0;
+    const words = new Uint32Array(topLevel.buffer);
+    const floats = new Float32Array(topLevel.buffer);
+    const firstNode = TOP_LEVEL_HEADER_BYTES / 4 + instanceCount * INSTANCE_RECORD_WORDS;
+    let sum = 0;
+    for (let node = 0; node < nodeCount; node++) {
+        const base = firstNode + node * BVH_NODE_WORDS;
+        for (let side = 0; side < 2; side++) {
+            if (words[base + (side === 0 ? NODE_WORD.leftIndex : NODE_WORD.rightIndex)] === EMPTY_CHILD_INDEX) continue;
+            const count = words[base + (side === 0 ? NODE_WORD.leftCount : NODE_WORD.rightCount)];
+            const min = base + (side === 0 ? NODE_WORD.leftMin : NODE_WORD.rightMin);
+            const max = base + (side === 0 ? NODE_WORD.leftMax : NODE_WORD.rightMax);
+            const x = floats[max] - floats[min];
+            const y = floats[max + 1] - floats[min + 1];
+            const z = floats[max + 2] - floats[min + 2];
+            sum += (x * y + y * z + z * x) * (count > 0 ? count : 1);
+        }
+    }
+    // The root's box: the union of node 0's children.
+    let x = floats[firstNode + NODE_WORD.leftMax] - floats[firstNode + NODE_WORD.leftMin];
+    let y = floats[firstNode + NODE_WORD.leftMax + 1] - floats[firstNode + NODE_WORD.leftMin + 1];
+    let z = floats[firstNode + NODE_WORD.leftMax + 2] - floats[firstNode + NODE_WORD.leftMin + 2];
+    if (words[firstNode + NODE_WORD.rightIndex] !== EMPTY_CHILD_INDEX) {
+        const extent = (axis: number): number =>
+            Math.max(floats[firstNode + NODE_WORD.leftMax + axis], floats[firstNode + NODE_WORD.rightMax + axis]) - Math.min(floats[firstNode + NODE_WORD.leftMin + axis], floats[firstNode + NODE_WORD.rightMin + axis]);
+        x = extent(0);
+        y = extent(1);
+        z = extent(2);
+    }
+    const root = x * y + y * z + z * x;
+    return root > 0 && Number.isFinite(sum) ? sum / root : 0;
+}
+
+/**
  * Refits a top level in place to `instances` (the array it was built from,
  * with new transforms, masks or materials): every record is written again and
  * every box recomputed bottom up, and the tree keeps its shape. Possible only

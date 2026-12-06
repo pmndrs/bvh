@@ -41,8 +41,10 @@
  * removing objects, changing instance matrices or counts, or editing a
  * geometry's positions or index (with `needsUpdate`), call
  * `scene.updateMatrixWorld()` and then `update()`. It reads the scene again:
- * when only transforms, visibility, layers or instance matrices changed it
- * rebuilds the top level only; new geometry or ranges get their trees (each
+ * when only transforms, layers or instance matrices changed it refits the
+ * top level in place (and rebuilds it when the set of objects that can be hit
+ * changed, or once objects have moved far enough that the refitted tree is
+ * slow; `topLevelUpdate`, `rebuildAtCost`); new geometry or ranges get their trees (each
  * geometry and range is built once and kept while used), and a geometry whose
  * position attribute or index changed (object or version) gets its tree
  * rebuilt. A raycast that finds a geometry edited since `update()` warns once
@@ -64,6 +66,16 @@ export interface BvhSceneRaycasterOptions extends BvhSceneFromObject3DOptions {
     readonly builder?: TinyBvhBuilder;
     /** Hit hidden objects too, as three's `Raycaster` does. Default true; false skips objects that aren't `visible` with every ancestor. */
     readonly includeHidden?: boolean;
+    /**
+     * What {@link BvhSceneRaycaster.update} does to the scene's top level when
+     * the meshes are the same. `'refit'` (default) keeps its shape and rewrites
+     * the boxes, and rebuilds when objects were shown, hidden, added or removed
+     * or when the refitted tree has become slow (`rebuildAtCost`). `'rebuild'`
+     * builds it again every time.
+     */
+    readonly topLevelUpdate?: 'refit' | 'rebuild';
+    /** With `'refit'`: rebuild when the top level's cost passes this many times its cost when built. Default 1.5 (`CpuSceneBvh.refitInstances`). */
+    readonly rebuildAtCost?: number;
 }
 
 /** The callbacks of {@link BvhSceneRaycaster.shapecast}: three-mesh-bvh's `ObjectBVH.shapecast` callbacks, with three's `Box3`. */
@@ -161,7 +173,7 @@ export class BvhSceneRaycaster {
     /**
      * Reads the scene again (call `updateMatrixWorld()` first): needed after
      * objects move or change and after geometry edits (see the file comment).
-     * Rebuilds only the top level when the meshes are the same; builds trees
+     * Refits (or rebuilds) only the top level when the meshes are the same; builds trees
      * for new geometry or ranges, or edited positions or index, and drops
      * unused ones. Returns whether meshes changed.
      */
@@ -202,7 +214,8 @@ export class BvhSceneRaycaster {
         this.meshVersions = meshVersions;
         this.staleWarned = false;
         if (sameMeshes) {
-            this.bvh!.setInstances(instances);
+            if (this.options.topLevelUpdate === 'rebuild') this.bvh!.setInstances(instances);
+            else this.bvh!.refitInstances(instances, { rebuildAtCost: this.options.rebuildAtCost });
             return false;
         }
         const trees = meshKeys.map((key, i) => {
