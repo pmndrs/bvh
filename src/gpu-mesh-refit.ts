@@ -547,7 +547,8 @@ export class GpuMeshRefit {
      * The tree moved to another place in the target's node buffer (a scene
      * that compacted its nodes, `SceneTrees.trim`): its root is now at
      * `nodeWordOffset`, as {@link setTree}'s placement names it. The shape,
-     * the triangles' place and the stats stay.
+     * the triangles' place and the stats stay ({@link moveTriangles} moves
+     * the triangles).
      */
     moveTree(nodeWordOffset: number): void {
         if (this.quantized) {
@@ -563,6 +564,19 @@ export class GpuMeshRefit {
         } else {
             this.refit.setNodeWordOffset(nodeWordOffset);
         }
+    }
+
+    /**
+     * The tree's triangle records moved to another place in the target's
+     * triangle buffer (a scene that compacted its triangles,
+     * `SceneTrees.trimTriangles`): the mesh's first record is now at
+     * `triangleWordOffset`, as {@link setTree}'s placement names it. The
+     * shape, the nodes' place and the stats stay. Read at the next
+     * {@link encode}, which writes the refit's parameters.
+     */
+    moveTriangles(triangleWordOffset: number): void {
+        if (!Number.isInteger(triangleWordOffset) || triangleWordOffset < 0) throw new RangeError(`GpuMeshRefit.moveTriangles: triangleWordOffset must be a non-negative integer, got ${triangleWordOffset}`);
+        this.triangleWordOffset = triangleWordOffset;
     }
 
     /** Records the triangle step and the refit into `pass`. The vertices must be written by an earlier command. */

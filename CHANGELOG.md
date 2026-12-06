@@ -5,6 +5,13 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **`SceneTrees.trimTriangles()`** packs the triangle buffer as `trim()` packs the node buffer: at the next quiet update
+  (nothing building or waiting, no capped-load reserve left) the placed trees' records, with an indexed tree's header
+  and a merged group's side tables, move to the front of a buffer of their exact size, and the old one is freed at the
+  update after. The records are copied as they are (`onTrianglesWritten` does not fire); `version` changes and
+  placements read before from `meshStatus` are stale, as after `trim()`. `triangleTrimCount` counts them, and
+  `GpuMeshRefit.moveTriangles(triangleWordOffset)` is how a deforming mesh's refit follows. For pmndrs/gi#21: a
+  small mesh added after a load doubled Sponza's 262 MiB of triangles to 525 MiB, which nothing could give back.
 - **`BvhSceneRaycaster.update()` refits the scene's top level** when objects only moved, in place of rebuilding it,
   and rebuilds when the set of objects that can be hit changed or the refitted tree's cost has passed `rebuildAtCost`
   (default 1.5) times the built one. `topLevelUpdate: 'rebuild'` gives the old behaviour.

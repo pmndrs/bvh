@@ -1239,6 +1239,10 @@ export class SceneTrees {
     private readonly trimWhenRefined: boolean;
     /** Node buffer trims done ({@link trim}, `trimWhenRefined`). */
     private trims = 0;
+    /** {@link trimTriangles} was asked for: the triangle buffer is packed at the next quiet update. */
+    private triangleTrimAsked = false;
+    /** Triangle buffer trims done ({@link trimTriangles}). */
+    private triangleTrims = 0;
     /** `deformingLayouts: 'compact'`: deforming meshes keep {@link PoseLayout}s, not whole layouts. */
     private readonly compactPoseLayouts: boolean;
     /** `parents: 'refit'`: only trees a refit uses carry parents. */
@@ -2524,6 +2528,8 @@ export class SceneTrees {
         this.notifyWaiters();
         // A trim moves trees: after the placements above, before anything below writes into a tree.
         if ((this.trimAsked || this.trimWhenRefined) && this.quiet()) this.trimNodes(encoder);
+        // The triangle trim waits for the reserve too: a capped load's set-aside room is in use but holds no tree.
+        if (this.triangleTrimAsked && this.quiet() && this.reserve.triangles.units === 0) this.packTriangles(encoder);
         // CPU poses, after the trees placed above (their copies and growths are in the encoder before these).
         this.writeCpuPoses(encoder);
         // Poses and trees placed above, refit before anything traces; then a drift rebuild if one is due.
@@ -2556,6 +2562,7 @@ export class SceneTrees {
      * again), and placements read before ({@link meshStatus}) are stale. The
      * scene's deforming meshes follow by themselves. `trimWhenRefined` asks
      * for it whenever the scene is quiet and the buffer has room to give.
+     * {@link trimTriangles} does the same for the triangle buffer.
      */
     trim(): void {
         this.checkLive();
@@ -2565,6 +2572,33 @@ export class SceneTrees {
     /** Node buffer trims done so far. */
     get trimCount(): number {
         return this.trims;
+    }
+
+    /**
+     * Trims the triangle buffer at the next quiet update, as {@link trim}
+     * trims the node buffer: the placed trees' triangle records (an indexed
+     * tree's header and a merged group's side tables with them) are packed to
+     * the front of a new buffer of their exact size, in that update's
+     * encoder, and the old buffer is freed at the update after. A capped
+     * load's reserve waits it out (the room is in use but holds no tree yet).
+     *
+     * The growth room goes, so the next tree makes the buffer grow again.
+     * Records move but are not rewritten (their flags, materials and merged
+     * identities are copied as they are), so `onTrianglesWritten` does not
+     * fire for a trim. {@link version} changes (make bind groups again), and
+     * placements read before ({@link meshStatus}) are stale. The GPU top
+     * level's mesh table, the CPU top level and deforming meshes' refits
+     * follow by themselves. Indexed scenes keep their positions buffer as
+     * it is: only the triangle buffer is packed.
+     */
+    trimTriangles(): void {
+        this.checkLive();
+        this.triangleTrimAsked = true;
+    }
+
+    /** Triangle buffer trims done so far ({@link trimTriangles}). */
+    get triangleTrimCount(): number {
+        return this.triangleTrims;
     }
 
     /** Nothing building, waiting or reserved: trees can move. */
@@ -2586,10 +2620,35 @@ export class SceneTrees {
         const moved = this.nodes.compact(encoder, ranges);
         this.encoderWritesStorage = true;
         this.trims++;
+        this.movePlacedTrees((tree) => ({ ...tree, nodeOffset: moved.get(tree.nodeOffset - this.nodeLeading)! + this.nodeLeading }));
+    }
+
+    /** Packs every placed tree's triangle range (its leading units first) to the front of a buffer of their size, and moves their placements. */
+    private packTriangles(encoder: GPUCommandEncoder): void {
+        // Nothing to give back, or no tree yet (an empty scene keeps its first size).
+        if (this.placed.size === 0 || this.triangles.byteLength <= Math.max(this.triangleBytes, this.triangles.usedBytes)) {
+            if (this.placed.size > 0) this.triangleTrimAsked = false;
+            return;
+        }
+        const ranges = [...this.placed.values()].map((tree) => ({ offset: tree.triangleOffset - tree.triangleLeading, count: tree.triangleCount + tree.triangleLeading }));
+        // Only the placed trees may hold ranges (anything else would be left behind); otherwise a later quiet update tries again.
+        if (this.triangles.usedBytes !== ranges.reduce((total, range) => total + range.count, 0) * this.triangleBytes) return;
+        this.triangleTrimAsked = false;
+        const moved = this.triangles.compact(encoder, ranges);
+        this.encoderWritesStorage = true;
+        this.triangleTrims++;
+        // A tree's leading units move with its records, so the offset past them moves by the same amount.
+        this.movePlacedTrees((tree) => ({ ...tree, triangleOffset: moved.get(tree.triangleOffset - tree.triangleLeading)! + tree.triangleLeading }));
+    }
+
+    /**
+     * After a trim packed a buffer: gives each placed tree its new place, and
+     * the mesh table, deforming refits and CPU top level that point at it.
+     */
+    private movePlacedTrees(move: (tree: PlacedTree) => PlacedTree): void {
         for (const [slot, tree] of [...this.placed]) {
-            const nodeOffset = moved.get(tree.nodeOffset - this.nodeLeading)! + this.nodeLeading;
-            if (nodeOffset === tree.nodeOffset) continue;
-            const placed: PlacedTree = { ...tree, nodeOffset };
+            const placed = move(tree);
+            if (placed.nodeOffset === tree.nodeOffset && placed.triangleOffset === tree.triangleOffset) continue;
             this.placed.set(slot, placed);
             this.gpuTopLevel?.setMeshTree(this.tableSlot(slot), placed);
             this.deforming?.treeMoved(slot, { ...this.refitPlacement(slot, placed) });

@@ -29,7 +29,8 @@
  * with vertices of its own, posed through the first six poses, so two refits
  * take turns with one shared box buffer in each update's pass, and the node
  * buffer is trimmed whenever the scene is quiet (the refits follow the moved
- * trees).
+ * trees). When the half cloth goes, `trimTriangles` packs the triangle
+ * buffer too, and the cloth's refit reads its records where they moved.
  *
  * Each runs with records and indexed leaves, in `f32`, quantized, BVH4 and
  * CWBVH nodes. Wide (docs/internals/design/wide-nodes.md, section 2): the
@@ -212,16 +213,22 @@ await runGpuTest(
             }
 
             if (levers) {
-                // The half cloth goes: the trim after it moves the trees behind its range, the cloth's refit with them.
-                const before = scene.meshStatus(clothMesh).placement!.nodeOffset;
+                // The half cloth goes: the trims after it move the trees behind its range (nodes and triangle records), the cloth's refit with them.
+                const before = scene.meshStatus(clothMesh).placement!;
                 scene.removeInstance(handles[3]);
                 scene.removeMesh(halfMesh);
                 halfInScene = false;
                 const trimsBefore = scene.trimCount;
+                const triangleTrimsBefore = scene.triangleTrimCount;
+                scene.trimTriangles();
                 frame();
                 frame();
-                results[`${label} cloth moved by the trim`] = scene.meshStatus(clothMesh).placement!.nodeOffset !== before;
+                const after = scene.meshStatus(clothMesh).placement!;
+                results[`${label} cloth moved by the trim`] = after.nodeOffset !== before.nodeOffset;
+                results[`${label} cloth records moved by the triangle trim`] = after.triangleOffset !== before.triangleOffset;
                 assert(scene.trimCount > trimsBefore, 'trimWhenRefined did not trim after the removal');
+                assert(scene.triangleTrimCount > triangleTrimsBefore, 'trimTriangles did not trim after the removal');
+                assert(scene.memory.triangles === scene.memory.trianglesInUse, `the triangle buffer holds ${scene.memory.triangles} bytes for ${scene.memory.trianglesInUse} in use after trimTriangles`);
                 positions = pose(rest.positions, 4.9, 0);
                 setPose(positions);
                 frame();

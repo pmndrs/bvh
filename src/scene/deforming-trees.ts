@@ -233,11 +233,17 @@ export class DeformingTrees {
         mesh.refitDue = mesh.vertices !== null;
     }
 
-    /** The mesh's placed tree moved in the node buffer (`SceneTrees.trim`): the refit follows it, keeping its shape and drift. */
+    /**
+     * The mesh's placed tree moved in the node buffer (`SceneTrees.trim`) or
+     * the triangle buffer (`SceneTrees.trimTriangles`): the refit follows it,
+     * keeping its shape and drift. Only what moved is told (a quantized
+     * refit's move drops its quantize job, which the next refit makes again).
+     */
     treeMoved(slot: number, placement: DeformingTreePlacement): void {
         const mesh = this.meshes.get(slot);
         if (!mesh?.placement) return;
-        mesh.refit.moveTree(placement.nodeWordOffset);
+        if (placement.nodeWordOffset !== mesh.placement.nodeWordOffset) mesh.refit.moveTree(placement.nodeWordOffset);
+        if (placement.triangleWordOffset !== mesh.placement.triangleWordOffset) mesh.refit.moveTriangles(placement.triangleWordOffset);
         mesh.placement = placement;
     }
 

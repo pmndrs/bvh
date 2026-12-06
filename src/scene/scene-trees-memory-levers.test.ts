@@ -351,6 +351,170 @@ describe('SceneTrees.trim and trimWhenRefined (the node buffer packed after the 
     }
 });
 
+describe('SceneTrees.trimTriangles (the triangle buffer packed once the scene is quiet)', () => {
+    /** A ray straight down onto a unit quad centred at (x, 0, 0). */
+    const downOnto = (x: number): TraceRay => ({ origin: [x + 0.3, 0.4, 5], direction: [0, 0, -1], tMin: 0, tMax: 100 });
+    const at = (x: number) => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 0, 0, 1];
+
+    /** `sceneOf(6)` with its handles, settled on tinybvh's trees; `settle` lets a later change settle the same way. */
+    async function loadWithHandles(options: Partial<SceneTreesOptions>) {
+        const { gpu, scene, frame } = await setUp({ holdRefinements: true, ...options });
+        const { geometries, instances, rays } = sceneOf(6);
+        const meshes = geometries.map((geometry) => scene.addMesh(geometry));
+        const handles = instances.map((instance) => scene.addInstance({ ...instance, mesh: meshes[instance.meshIndex] }));
+        const settle = async () => {
+            frame();
+            await scene.whenBuilt();
+            frame();
+            await scene.whenRefined();
+            scene.releaseRefinements();
+            frame();
+            frame();
+        };
+        await settle();
+        return { gpu, scene, frame, settle, meshes, handles, rays };
+    }
+
+    for (const variant of [
+        { name: 'copy, the defaults (quantized, merged, capped)', options: {} },
+        { name: 'copy, f32, unmerged, uncapped', options: { nodeFormat: 'f32' as const, mergeStaticInstances: false, gpuMaxBatchBytes: Infinity } },
+        { name: 'copy, indexed, merged (headers and side tables move with their records)', options: { triangleLeaves: 'indexed' as const, gpuMaxBatchBytes: Infinity } },
+        { name: 'adopt, quantized, indexed, merged, with the node trim in the same update', options: { gpuTreeOutputs: 'adopt' as const, triangleLeaves: 'indexed' as const, gpuMaxBatchBytes: Infinity, trimWhenRefined: true } },
+        { name: 'adopt, f32, unmerged', options: { gpuTreeOutputs: 'adopt' as const, nodeFormat: 'f32' as const, gpuMaxBatchBytes: Infinity, mergeStaticInstances: false, trimWhenRefined: false } },
+    ]) {
+        it(`${variant.name}: packs the records to their size with the same hits; trees move; a later mesh grows the buffer again`, async () => {
+            const { scene, settle, frame, meshes, handles, rays } = await loadWithHandles({ trimWhenRefined: false, ...variant.options });
+            // A small mesh after the load grows the buffer; then mesh 1 (not static, its own tree) goes, leaving a hole the trim closes.
+            const extra = scene.addMesh(tessellatedQuad(3, 1));
+            scene.addInstance({ mesh: extra, objectToWorld: at(20), instanceIndex: 900, static: false });
+            await settle();
+            scene.removeInstance(handles[1]);
+            scene.removeMesh(meshes[1]);
+            await settle();
+            const allRays = [...rays, downOnto(20)];
+            const before = scene.memory;
+            expect(before.triangles).toBeGreaterThan(before.trianglesInUse);
+            const hitsBefore = hits(scene, allRays);
+            expect(hitsBefore.at(-1)!.startsWith('900/')).toBe(true);
+            const kept = [...meshes.filter((_, index) => index !== 1), extra];
+            const placementsBefore = kept.map((mesh) => scene.meshStatus(mesh).placement);
+            const nodeTrims = scene.trimCount;
+            const version = scene.version;
+
+            scene.trimTriangles();
+            frame();
+            const after = scene.memory;
+            expect(scene.triangleTrimCount).toBe(1);
+            expect(after.triangles).toBe(before.trianglesInUse);
+            expect(after.trianglesInUse).toBe(before.trianglesInUse);
+            expect(scene.version).toBeGreaterThan(version);
+            expect(hits(scene, allRays)).toEqual(hitsBefore);
+            const placementsAfter = kept.map((mesh) => scene.meshStatus(mesh).placement);
+            expect(placementsAfter.some((placement, index) => placement !== null && placementsBefore[index] !== null && placement.triangleOffset !== placementsBefore[index].triangleOffset)).toBe(true);
+            // The node buffer is the node trim's business: without one, no tree moved there.
+            if (scene.trimCount === nodeTrims) {
+                expect(after.nodes).toBe(before.nodes);
+                expect(placementsAfter.map((placement) => placement?.nodeOffset)).toEqual(placementsBefore.map((placement) => placement?.nodeOffset));
+            }
+
+            // The old buffer goes at the next update; a trim with nothing to give back does nothing.
+            scene.trimTriangles();
+            frame();
+            expect(scene.triangleTrimCount).toBe(1);
+            expect(scene.memory.retired).toBe(0);
+
+            // A mesh added after the trim grows the buffer again and traces like the rest.
+            const late = scene.addMesh(tessellatedQuad(5, 1));
+            scene.addInstance({ mesh: late, objectToWorld: at(30), instanceIndex: 999, static: false });
+            await settle();
+            expect(scene.memory.trianglesInUse).toBeGreaterThan(before.trianglesInUse);
+            const tracer = createCpuTracer(readScene(scene));
+            expect(tracer.closest(downOnto(30))?.instanceIndex).toBe(999);
+            expect(tracer.closest(downOnto(20))?.instanceIndex).toBe(900);
+            scene.dispose();
+        });
+    }
+
+    it('waits for a quiet update: asked while a mesh builds, it packs once the tree is placed', async () => {
+        const { scene, frame } = await loadWithHandles({ mergeStaticInstances: false, gpuMaxBatchBytes: Infinity });
+        const extra = scene.addMesh(tessellatedQuad(4, 1));
+        scene.addInstance({ mesh: extra, objectToWorld: at(20), instanceIndex: 900, static: false });
+        scene.trimTriangles();
+        frame();
+        expect(scene.building).toBe(true);
+        expect(scene.triangleTrimCount).toBe(0);
+        await scene.whenBuilt();
+        frame();
+        await scene.whenRefined();
+        scene.releaseRefinements();
+        frame();
+        frame();
+        expect(scene.triangleTrimCount).toBe(1);
+        expect(scene.memory.triangles).toBe(scene.memory.trianglesInUse);
+        expect(createCpuTracer(readScene(scene)).closest(downOnto(20))?.instanceIndex).toBe(900);
+        scene.dispose();
+    });
+
+    for (const triangleLeaves of ['records', 'indexed'] as const) {
+        it(`${triangleLeaves}: a deforming mesh's refit and CPU pose follow its records when the trim moves them`, async () => {
+            const gpu = createFakeGpu({}, { features: ['subgroups'], kernels: SCENE_KERNELS });
+            const scenes = [];
+            for (const trimTriangles of [false, true]) {
+                const hploc = new FakeHploc(gpu.device);
+                const scene = await SceneTrees.create(gpu.device, { nodeFormat: 'f32', triangleLeaves, topLevel: 'cpu', firstTreeBuilder: new GpuFirstTrees(gpu.device, { hploc, triangleLeaves }) });
+                const frame = () => {
+                    const encoder = gpu.createEncoder();
+                    scene.update(encoder);
+                    gpu.submit(encoder);
+                };
+                const { geometries, instances } = sceneOf(4);
+                const meshes = geometries.map((geometry) => scene.addMesh(geometry));
+                const handles = instances.map((instance) => scene.addInstance({ ...instance, mesh: meshes[instance.meshIndex], static: false }));
+                const sheet = tessellatedQuad(4, 1);
+                const cloth = scene.addMesh(sheet, { deforming: { bounds: [-5, -5, -5, 5, 5, 5] } });
+                scene.addInstance({ mesh: cloth, objectToWorld: at(0), instanceIndex: 50 });
+                frame();
+                await scene.whenRefined();
+                frame();
+                frame();
+                // A mesh before the cloth goes: its range is a hole the trim closes, moving the cloth's records.
+                scene.removeInstance(handles[0]);
+                scene.removeMesh(meshes[0]);
+                frame();
+                if (trimTriangles) scene.trimTriangles();
+                frame();
+                frame();
+                // The CPU pose after the trim, written where the records are now.
+                scene.setPoseCpu(cloth, hill(sheet));
+                frame();
+                frame();
+                scenes.push({ scene, frame, cloth, placement: scene.meshStatus(cloth).placement! });
+            }
+            const [untrimmed, trimmed] = scenes;
+            expect(trimmed.scene.triangleTrimCount).toBe(1);
+            expect(trimmed.placement.triangleOffset).not.toBe(untrimmed.placement.triangleOffset);
+            expect(trimmed.placement.nodeOffset).toBe(untrimmed.placement.nodeOffset);
+            expect(trimmed.scene.memory.triangles).toBe(trimmed.scene.memory.trianglesInUse);
+            const grid: TraceRay[] = Array.from({ length: 400 }, (_, index) => ({ origin: [-0.95 + 0.1 * (index % 20), -0.95 + 0.1 * Math.floor(index / 20), 4], direction: [0, 0, -1], tMin: 0, tMax: 100 }));
+            const rays = [...randomRays(createRandom(4), 800, [-6, -6, -6, 6, 6, 6], 1), ...grid];
+            const trimmedHits = hits(trimmed.scene, rays);
+            expect(trimmedHits).toEqual(hits(untrimmed.scene, rays));
+            expect(trimmedHits.filter((hit) => hit.startsWith('50/')).length).toBeGreaterThan(200);
+
+            // A GPU pose after the trim: the refit reads the records where they are now (its parameters, written at the refit).
+            const wordsPerTriangle = triangleLeaves === 'records' ? 12 : 4;
+            const vertexCount = 25; // tessellatedQuad(4, 1): 5 by 5 vertices
+            trimmed.scene.setPose(trimmed.cloth, { positionBuffer: gpu.device.createBuffer({ size: vertexCount * 12, usage: 0x80 }), vertexCount });
+            trimmed.frame();
+            const internal = trimmed.scene as unknown as { deforming: { meshes: Map<number, { placement: { triangleWordOffset: number }; refit: { params: FakeBuffer } }> } };
+            const refit = internal.deforming.meshes.get(trimmed.cloth)!;
+            expect(refit.placement.triangleWordOffset).toBe(trimmed.placement.triangleOffset * wordsPerTriangle);
+            expect(refit.refit.params.words[1]).toBe(trimmed.placement.triangleOffset * wordsPerTriangle);
+            for (const { scene } of scenes) scene.dispose();
+        });
+    }
+});
+
 describe("compactPoseLayout and deformingLayouts: 'compact' (a deforming mesh keeps nodes, parents and 4 bytes per triangle)", () => {
     /** A quad with app flags (bit 0) on some triangles, materials on others, and the padding word set by hand on a few slots. */
     const flagged = (cells: number): MeshGeometry => {
