@@ -22,9 +22,9 @@ BVH_PAGE_QUERY='scene=sponza&full&nodeFormat=f32' pnpm examples:smoke --filter c
 
 `corners: 'positions'` ran at 0.90-1.02x the records tree's rates (closest point on the room 0.77x). Refit, ms, records / positions / three-mesh-bvh SAH: knot 2.65 / 3.02 / 2.63, room 7.60 / 5.54 / 7.31, Sponza 191 / 135 / 164. Scene trees, update: ours 19.4 ms against `ObjectBVH`'s 6.79 at 10,000 objects, 236 against 105 at 100,000 (ours rebuilt; see below).
 
-**32-byte nodes** (branch `cpu-quantized-nodes`, `nodeFormat: 'quantized'`, off by default). Memory with `corners: 'positions'`: knot 4.9 to 3.3 MiB, room 11.8 to 8.2, Sponza 284.4 to 191.8 (3.8x three-mesh-bvh SAH's 50.6). Quantized over 64-byte in one process, rounds interleaved: raycasts 0.96-1.19x, box 0.98-1.02x, closest point 0.91-1.03x, sphere 0.87-0.93x (before the flat walk below), refit 1.4-1.6x the time. Same answers. The 64-byte path against `cpu-ray-walk` in one process: 0.93-1.05x over every query and scene, which is the noise of that harness.
+**32-byte nodes** (`nodeFormat: 'quantized'`, off by default; in 0.1.3). Memory with `corners: 'positions'`: knot 4.9 to 3.3 MiB, room 11.8 to 8.2, Sponza 284.4 to 191.8 (3.8x three-mesh-bvh SAH's 50.6). Quantized over 64-byte in one process, rounds interleaved: raycasts 0.96-1.19x, box 0.98-1.02x, closest point 0.91-1.03x, sphere 0.87-0.93x (before the flat walk below), refit 1.4-1.6x the time. Same answers. The 64-byte path against `cpu-ray-walk` in one process: 0.93-1.05x over every query and scene, which is the noise of that harness.
 
-**Smaller items** (branch `cpu-small-queries`), each against `cpu-ray-walk` in one process, `corners: 'positions'`:
+**Smaller items** (in 0.1.3), each against the ray-walk commit before them in one process, `corners: 'positions'`:
 
 | Scene | `raycastFirst`, outside | `raycastFirst`, inside | `intersectsSphere` |
 | --- | ---: | ---: | ---: |
