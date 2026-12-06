@@ -374,7 +374,7 @@ To reproduce: `node --experimental-transform-types --no-warnings --import ./comp
 
 ## 15. The triangle test's fast path, and the furnished room from inside. Apple M5, 2026-11-30; the RTX 3060 and the Intel UHD still to run
 
-Branch `triangle-test-fast-path` (not merged: the Windows GPUs gate it). `compare/RESULTS.md` had ours at 0.84-0.86x three-mesh-bvh/webgpu on the furnished room's closest hits from inside, cause open. The M5 shows the same gap (0.87x), so it was looked for there.
+Merged as PR #17 on 2026-12-04 and released in 0.1.3 (`aa415d5`; before it, `69d59a1`), without the Windows runs below, which are still owed. `compare/RESULTS.md` had ours at 0.84-0.86x three-mesh-bvh/webgpu on the furnished room's closest hits from inside, cause open. The M5 shows the same gap (0.87x), so it was looked for there.
 
 **Not the order, not the leaves.** `compare/node/leaf-size.ts` (Node, no GPU; box tests / triangle tests / box tests of the slowest ray of each 32, room, inside rays): our tree 25.2 / 6.4 / 99.6; with leaves of up to 8, 24.5 / 7.3 / 94.7; three-mesh-bvh's SAH tree under our walk's order 22.2 / 15.9 / 89.8; its tree with leaf 4, 25.6 / 6.8 / 95.0. Tie rules change nothing on inside rays (`closest-ties.ts`), and three-mesh-bvh's split-axis order (`--order axis`) is level with ours on the room's inside rays, worse from outside (21.4 against 18.3 box tests) and 2% fewer box tests on Sponza's inside rays. The GPU's counted walks (`?counts`): ours 27.3 / 6.5 / 101 (two of the box tests are the one-instance top level), theirs 21.6 / 16.3 / 76.
 
@@ -396,7 +396,7 @@ Branch `triangle-test-fast-path` (not merged: the Windows GPUs gate it). `compar
 **To run on Windows** (each GPU; a failing oracle stops the pass):
 
 ```
-git checkout triangle-test-fast-path
+git checkout main
 pnpm test
 pnpm test:gpu:page trace-oracle,trace-inline,query-oracle,sdf-oracle,three-trace --gpu nvidia
 pnpm test:gpu:page trace-oracle,trace-inline,query-oracle,sdf-oracle,three-trace --gpu intel
@@ -404,17 +404,17 @@ $env:BVH_PAGE_QUERY = 'scene=furnished-room&full&counts'; pnpm examples:smoke --
 $env:BVH_PAGE_QUERY = 'scene=sponza&full';                pnpm examples:smoke --filter compare-gpu --gpu nvidia --json sponza.json
 $env:BVH_PAGE_QUERY = 'scene=torus-knot&full';            pnpm examples:smoke --filter compare-gpu --gpu nvidia --json knot.json
 ```
-and the same three `compare-gpu` runs on `main` for the before column, two runs each, started cool. Then the surface-ray pages (section 2a) once on each branch. Decides: merge if the oracles pass on both GPUs and no measured set is slower than `main` beyond noise. **Dennis decides.**
+and the same three `compare-gpu` runs on `69d59a1` for the before column, two runs each, started cool. Then the surface-ray pages (section 2a) once on each commit. Decides: keep it if the oracles pass on both GPUs and no measured set is slower than before beyond noise; otherwise revert `aa415d5`. **Dennis decides.**
 
 **Measured on the M5 and not built** (`docs/performance/memory.mdx`, "Measured and not taken"): larger leaves by collapsing subtrees (`?leaf=4`: 11% of Sponza's bytes for 0.92-0.96x closest hits), and a 40-byte triangle record read as scalars (12% for 0.93-0.96x; a throwaway patch, not kept).
 
 ## 16. The CPU ray walk and `/three`'s shared positions. Apple M5, 2026-12-01; the i9 and Chrome still to run
 
-On branch `cpu-ray-walk` until its pull request merges (CPU only, no walk change on the GPU, so nothing here gates anything). `CpuMeshBvh`'s raycasts run `src/query/mesh-ray-walk.ts`, and `/three` builds `corners: 'positions'` by default (`compare/RESULTS.md`, "CPU ray walk and the three default").
+In 0.1.3 (CPU only, no walk change on the GPU, so nothing here gates anything). `CpuMeshBvh`'s raycasts run `src/query/mesh-ray-walk.ts`, and `/three` builds `corners: 'positions'` by default (`compare/RESULTS.md`, "CPU ray walk and the three default").
 
 The i9 rows this should move: three-mesh-bvh SAH at 1.14-1.47x our CPU ray rate on the knot and the room and Rapier at 1.10-1.25x (section "The Windows laptop re-run" of RESULTS), and Chrome's 60-69% of SAH on the knot (2026-11-18). To measure, with nothing else running:
 ```
-pnpm compare:node --no-scene                       # the three meshes: rays, queries, refit, memory
+pnpm compare:node --no-scene                       # the three meshes: rays, queries, refit, memory (includes ours-quantized)
 pnpm examples:dev                                  # then /compare/raycast/ in Chrome, knot, room and Sponza
 ```
 Report the "CPU raycasts" tables and the refit column. The docs' CPU ray rows (`docs/performance/comparison.mdx`) are rewritten from this run, not before.

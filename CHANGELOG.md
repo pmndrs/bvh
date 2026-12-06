@@ -5,6 +5,8 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+## 0.1.3
+
 - **`SceneTrees.trimTriangles()`** packs the triangle buffer as `trim()` packs the node buffer: at the next quiet update
   (nothing building or waiting, no capped-load reserve left) the placed trees' records, with an indexed tree's header
   and a merged group's side tables, move to the front of a buffer of their exact size, and the old one is freed at the
@@ -104,6 +106,8 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
   Merged groups' meshes are no longer mesh handles (`groupStatus`, `mergedGroups` and events' `group` name them).
 - **A mesh with no instance at the first update keeps building** when that update merges: before, it was taken for
   merged away (no tree, and `addInstance` on it threw).
+
+## 0.1.2
 
 - **No node room for swaps that never come**: with `refine: false` a GPU tree is final, so the node buffer no longer
   grows by an extra eighth for tinybvh's swaps when GPU trees make it grow.
