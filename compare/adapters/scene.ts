@@ -83,7 +83,8 @@ function buildOursScene(scene: CompareScene, refit = false): BuiltScene {
             const [hit] = bvh.raycast({ origin: ray.origin, direction: ray.direction, tMin: 0, tMax: Infinity }, { firstHitOnly: true });
             return hit ? { object: hit.instance, triangle: hit.triangle, t: hit.t } : null;
         },
-        update: () => (refit ? void bvh.refitInstances(instances()) : bvh.setInstances(instances())),
+        // rebuildAtCost Infinity: the refit alone, as ObjectBVH.refit is measured.
+        update: () => (refit ? void bvh.refitInstances(instances(), { rebuildAtCost: Infinity }) : bvh.setInstances(instances())),
         memory() {
             const s = bvh.scene;
             return { bytes: s.topLevel.buffer.byteLength + s.nodes.byteLength + s.triangles.byteLength, method: 'byteLength of the top level (instance records and nodes) and the mesh tree (nodes and triangle records)' };

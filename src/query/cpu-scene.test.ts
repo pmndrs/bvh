@@ -211,11 +211,34 @@ describe('CpuSceneBvh.refitInstances', () => {
             for (const [round, extent] of [[0, 12], [1, 30], [2, 3]] as const) {
                 // New transforms (mirrors too), and masks and materials changed with them.
                 current = current.map((instance, i) => ({ ...instance, objectToWorld: randomAffine(random, { extent, mirror: true }), mask: (i + round) % 5 === 0 ? 0x02 : 0x01 }));
-                expect(scene.refitInstances(current), `${first}, round ${round}`).toBe(true);
+                expect(scene.refitInstances(current, { rebuildAtCost: Infinity }), `${first}, round ${round}`).toBe(true);
                 hits += sameAnswers(scene, build(geometries, current), random, `${first}, round ${round}`);
             }
             expect(hits).toBeGreaterThan(50);
         }
+    });
+
+    it('rebuilds once the refitted top level costs too much, and not for small moves', () => {
+        const { random, geometries, instances } = makeScene(47);
+        const scene = build(geometries, instances);
+        const built = scene.topLevelCost;
+        expect(built).toBeGreaterThan(0);
+        // Small moves: the shape still fits, so the same buffer is refitted.
+        const buffer = scene.scene.topLevel.buffer;
+        const nudged = instances.map((instance) => ({ ...instance, objectToWorld: Array.from(instance.objectToWorld, (value, k) => (k >= 12 && k < 15 ? value + (random() - 0.5) * 0.05 : value)) }));
+        expect(scene.refitInstances(nudged)).toBe(true);
+        expect(scene.scene.topLevel.buffer).toBe(buffer);
+        expect(scene.topLevelCost).toBeLessThan(built * 1.5);
+        // Every instance somewhere else: refitted alone the cost is far over the limit.
+        const shuffled = instances.map((instance) => ({ ...instance, objectToWorld: randomAffine(random, { extent: 12 }) }));
+        const kept = build(geometries, instances);
+        expect(kept.refitInstances(shuffled, { rebuildAtCost: Infinity })).toBe(true);
+        expect(kept.topLevelCost).toBeGreaterThan(built * 1.5);
+        // By default it rebuilds then, to what a build gives, and refits again from there.
+        expect(scene.refitInstances(shuffled)).toBe(false);
+        expect(new Uint8Array(scene.scene.topLevel.buffer)).toEqual(new Uint8Array(build(geometries, shuffled).scene.topLevel.buffer));
+        expect(scene.refitInstances(shuffled)).toBe(true);
+        sameAnswers(scene, kept, random, 'rebuilt for cost against refitted only');
     });
 
     it('rebuilds, and says so, when the instances that can be hit changed; throws before writing', () => {
@@ -232,7 +255,7 @@ describe('CpuSceneBvh.refitInstances', () => {
             expect(scene.refitInstances(changed), name).toBe(false);
             sameAnswers(scene, build(geometries, changed), random, name);
             // The rebuilt top level refits again.
-            expect(scene.refitInstances(changed), name).toBe(true);
+            expect(scene.refitInstances(changed, { rebuildAtCost: Infinity }), name).toBe(true);
         }
         const last = changes[changes.length - 1][1];
         const before = new Uint8Array(scene.scene.topLevel.buffer).slice();

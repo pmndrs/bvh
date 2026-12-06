@@ -108,7 +108,7 @@ const hits = raycastScene(picker, raycaster); // what raycaster.intersectObject(
 
 // After objects move, show, hide, or come and go:
 scene.updateMatrixWorld();
-picker.update(); // the top level only, unless meshes changed
+picker.update(); // refits the top level, unless meshes changed
 
 const frustum = new Frustum().setFromProjectionMatrix(new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
 const seen = picker.intersectsFrustum(frustum, camera.layers); // [{ object, instanceId, group }]
@@ -124,7 +124,10 @@ const seen = picker.intersectsFrustum(frustum, camera.layers); // [{ object, ins
 - **Differs from three:** layers 8-31 aren't seen, skinned and morphed meshes are read in their rest pose, and points,
   lines and sprites aren't read.
 - Raycasts see the scene as of the last `update()`. Call `scene.updateMatrixWorld()` and `update()` after objects move,
-  show or hide, come or go, and after geometry edits. With the same meshes it rebuilds only the top level.
+  show or hide, come or go, and after geometry edits. With the same meshes it touches only the top level: it refits
+  it in place when objects only moved, and rebuilds it when the set of objects that can be hit changed or when the
+  refitted tree has become slow (`rebuildAtCost`, default 1.5 times the built tree's cost). `topLevelUpdate: 'rebuild'`
+  rebuilds every time, as before.
 - `intersectsFrustum(frustum, layers)` walks the top level with three's `Frustum.intersectsBox` and returns the objects
   and instances whose world box meets it.
 
