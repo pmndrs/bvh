@@ -6,7 +6,7 @@ import { createCpuTracer, newTraceStats } from './cpu-traversal.ts';
 import { buildMeshBvhWithTinyBvh } from './mesh-bvh-topology.ts';
 import { createRandom, randomRays, randomTriangleSoup } from './oracle-fixtures.ts';
 import { assembleTraceScene } from './scene-assembly.ts';
-import { batchKernelWgsl, traceModuleWgsl, type AnyHitOrder } from './wgsl.ts';
+import { batchKernelWgsl, defaultAnyHitOrder, traceModuleWgsl, type AnyHitOrder } from './wgsl.ts';
 
 const ORDERS: readonly AnyHitOrder[] = ['far', 'near', 'larger'];
 const tinyBvh = await createTinyBvhBuilder();
@@ -18,9 +18,10 @@ function walkText(module: string, name: string): string {
 }
 
 describe('anyHitOrder in the WGSL', () => {
-    it("changes only any-hit's child comparison (and 'larger' adds the area helper); 'far' is the default", () => {
-        const far = traceModuleWgsl();
-        expect(traceModuleWgsl({ anyHitOrder: 'far' })).toBe(far);
+    it("changes only any-hit's child comparison (and 'larger' adds the area helper); 'larger' is the default for binary nodes", () => {
+        const far = traceModuleWgsl({ anyHitOrder: 'far' });
+        expect(traceModuleWgsl()).toBe(traceModuleWgsl({ anyHitOrder: 'larger' }));
+        expect(traceModuleWgsl({ nodeFormat: 'f32' })).toBe(traceModuleWgsl({ nodeFormat: 'f32', anyHitOrder: 'larger' }));
         for (const order of ['near', 'larger'] as const) {
             const module = traceModuleWgsl({ anyHitOrder: order });
             expect(walkText(module, 'bvhWalkClosest')).toBe(walkText(far, 'bvhWalkClosest'));
@@ -34,6 +35,16 @@ describe('anyHitOrder in the WGSL', () => {
             expect(module.includes('fn bvhBoxHalfArea(')).toBe(order === 'larger');
         }
         expect(batchKernelWgsl('any', { anyHitOrder: 'larger' })).toContain('fn bvhBoxHalfArea(');
+    });
+
+    it("falls back to 'far' where 'larger' has no walk: the wide formats and the folded decode", () => {
+        expect(defaultAnyHitOrder('quantized')).toBe('larger');
+        expect(defaultAnyHitOrder('f32')).toBe('larger');
+        expect(defaultAnyHitOrder('quantized', 'folded')).toBe('far');
+        expect(defaultAnyHitOrder('bvh4')).toBe('far');
+        expect(defaultAnyHitOrder('cwbvh8')).toBe('far');
+        expect(traceModuleWgsl({ quantizedDecode: 'folded' })).toBe(traceModuleWgsl({ quantizedDecode: 'folded', anyHitOrder: 'far' }));
+        expect(traceModuleWgsl({ nodeFormat: 'bvh4' })).toBe(traceModuleWgsl({ nodeFormat: 'bvh4', anyHitOrder: 'far' }));
     });
 
     it('refuses an unknown order', () => {

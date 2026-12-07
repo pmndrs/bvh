@@ -185,10 +185,11 @@ describe('BvhTraceNodes', () => {
         const { renderer } = fakeRenderer();
         const source = { ...F32_RECORDS, buffers: { nodes: buffer('n'), triangles: buffer('t'), topLevel: buffer('l') } };
         const codeOf = (options?: { anyHitOrder?: 'far' | 'near' | 'larger' }) => (new BvhTraceNodes(renderer, source, options).module as unknown as { text: string }).text;
-        expect(codeOf()).not.toContain('fn bvhBoxHalfArea(');
-        expect(codeOf({ anyHitOrder: 'far' })).toBe(codeOf());
-        expect(codeOf({ anyHitOrder: 'larger' })).toContain('fn bvhBoxHalfArea(');
-        expect(codeOf({ anyHitOrder: 'near' })).not.toBe(codeOf());
+        // 'larger' is the default (defaultAnyHitOrder).
+        expect(codeOf()).toContain('fn bvhBoxHalfArea(');
+        expect(codeOf({ anyHitOrder: 'larger' })).toBe(codeOf());
+        expect(codeOf({ anyHitOrder: 'far' })).not.toContain('fn bvhBoxHalfArea(');
+        expect(codeOf({ anyHitOrder: 'near' })).not.toBe(codeOf({ anyHitOrder: 'far' }));
     });
 
     it('needs a WebGPU backend, and refuses masked helpers without ray masks', () => {

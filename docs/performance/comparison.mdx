@@ -33,9 +33,9 @@ Two other measurements matter when their work repeats. **Moving objects queried 
 
 | Any-hit pass | Measured choice | Where it applies |
 | --- | --- | --- |
-| Rays entering the furnished room from the surrounding sphere | `anyHitOrder: 'larger'` | On RTX it reached 1.21× three-mesh-bvh/webgpu. On rays from random interior points it also improved our rate, from 358 to 390 million rays/s, with the competitor still ahead at 413. |
-| Surface shadows through merged static geometry | Keep the default `'far'` | Larger-first delivered only 0.80–0.87× far-first's throughput on RTX Sponza and Bistro. M5 also favoured far-first on merged surface rays. |
-| Surface or air rays through instanced geometry | Prefer `'larger'` for passes like the measured ones | Larger-first delivered 1.11–1.48× far-first's throughput on the RTX Sponza and Bistro runs. Even with the same scene and ray origins, merging can change the best order. |
+| Rays entering the furnished room from the surrounding sphere | `anyHitOrder: 'larger'` (the default after 0.1.3) | On RTX it reached 1.21× three-mesh-bvh/webgpu. On rays from random interior points it also improved our rate, from 358 to 390 million rays/s, with the competitor still ahead at 413. |
+| Surface shadows through merged static geometry | Set `anyHitOrder: 'far'` | Larger-first delivered only 0.80–0.87× far-first's throughput on RTX Sponza and Bistro. M5 also favoured far-first on merged surface rays. |
+| Surface or air rays through instanced geometry | The default `'larger'` | Larger-first delivered 1.11–1.48× far-first's throughput on the RTX Sponza and Bistro runs. Even with the same scene and ray origins, merging can change the best order. |
 
 These settings change which child an **any-hit** query visits first. Every tested order returned the same visibility in the paired order checks. **Closest-hit** uses a separate traversal rule. Its shipped tie break helped the RTX exterior case from 101 to 445–449 million rays/s and left interior visit counts unchanged. Keep it. For a mixed renderer, choose defaults using GPU time for the actual mix of primary, bounce and shadow passes. A camera crossing a room boundary needs no mode switch. [Ray generator](https://github.com/pmndrs/bvh/blob/main/compare/core/rays.ts) · [Paired traversal results](/performance/builds-and-tracing)
 

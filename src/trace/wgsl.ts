@@ -807,7 +807,7 @@ ${folded ? FOLDED_NODE_TEST_WGSL : EXACT_NODE_TEST_WGSL}            let leftRefe
 
             if (hitLeft && hitRight) {
                 // Closest-hit visits the nearer child first; any-hit the farther one (anyHitOrder
-                // 'far', the default), the nearer ('near') or the larger ('larger'); see above.
+                // 'far'), the nearer ('near') or the larger ('larger'); see above.
                 if (${leftFirst}) {
                     stack[stackSize] = rightReference;
                     current = leftReference;
@@ -1157,8 +1157,9 @@ export interface TraceModuleOptions {
     readonly wideDecode?: WideDecode;
     /**
      * Which child any-hit enters first when the ray hits both, compiled in
-     * like `rayMasks` (see {@link AnyHitOrder}). Default `'far'`. Closest-hit
-     * always enters the nearer one. Answers are the same either way.
+     * like `rayMasks` (see {@link AnyHitOrder}). Default
+     * {@link defaultAnyHitOrder}: `'larger'` for binary nodes, `'far'` for the
+     * wide formats and the folded decode. Closest-hit always enters the nearer one. Answers are the same either way.
      */
     readonly anyHitOrder?: AnyHitOrder;
     /**
@@ -1212,12 +1213,14 @@ export interface TraceModuleOptions {
  * ray hits both children of a node. Every order gives the same answers; only
  * the work per ray changes.
  *
- * - `'far'` (the default): the farther child first. A shadow or probe ray
- *   starts on a surface, so its nearer child mostly holds the geometry it
- *   starts on, and its blocker lies ahead (T1.3: 1.1-2.8x faster than near
- *   first on the surface-ray bench).
+ * - `'far'`: the farther child first. A shadow or probe ray starts on a
+ *   surface, so its nearer child mostly holds the geometry it starts on, and
+ *   its blocker lies ahead (T1.3: 1.1-2.8x faster than near first on the
+ *   surface-ray bench). The default for the wide formats and for
+ *   `quantizedDecode: 'folded'`, which have no `'larger'` walk.
  * - `'near'`: the nearer child first, as closest-hit does.
- * - `'larger'`: the child with the larger box (surface area) first. A ray
+ * - `'larger'` (the default for binary nodes): the child with the larger box
+ *   (surface area) first. A ray
  *   that crosses the parent crosses a child with a chance in proportion to its
  *   area (the SAH's own assumption), so the larger child is the likelier to
  *   hold a blocker: a room's shell, a floor, a wall. It costs two box areas
@@ -1225,10 +1228,25 @@ export interface TraceModuleOptions {
  *   cut the slowest of 32 rays from outside from 78 box tests to about 24
  *   (docs/internals/design/trace.md, "Any-hit child order").
  *
- * It is one comparison in the same walk; switching back is setting the
- * option back (or leaving it out).
+ * Why `'larger'` is the default (issue #25; RTX 3060, 2026-12-06): it was
+ * faster than far-first on every measured set but one: rays from outside the
+ * furnished room (3.4x), instanced surface and air-grid rays on Sponza and
+ * Bistro (1.05-1.49x), air-grid rays through merged trees (1.02-1.10x). The
+ * one loss is shadow rays from surfaces through a merged tree (0.82-0.88x);
+ * a pass like that can set `'far'`.
+ *
+ * It is one comparison in the same walk; switching is setting the option.
  */
 export type AnyHitOrder = 'far' | 'near' | 'larger';
+
+/**
+ * The any-hit order a module gets when `anyHitOrder` is left out: `'larger'`,
+ * except where it has no walk (the wide formats, and `quantizedDecode:
+ * 'folded'`, whose nodes carry distances rather than boxes), which get `'far'`.
+ */
+export function defaultAnyHitOrder(nodeFormat: NodeFormat, quantizedDecode?: QuantizedDecode): AnyHitOrder {
+    return isWideNodeFormat(nodeFormat) || quantizedDecode === 'folded' ? 'far' : 'larger';
+}
 
 /**
  * How the ray walk turns a quantized node's planes into distances along the
@@ -1276,7 +1294,7 @@ export function traceModuleWgsl(options: TraceModuleOptions = {}): string {
         throw new RangeError(`traceModuleWgsl: nodeFormat must be 'f32', 'quantized', 'bvh4' or 'cwbvh8', got ${String(nodeFormat)}`);
     }
     const quantized = nodeFormat === 'quantized';
-    const anyHitOrder = options.anyHitOrder ?? 'far';
+    const anyHitOrder = options.anyHitOrder ?? defaultAnyHitOrder(nodeFormat, options.quantizedDecode);
     if (anyHitOrder !== 'far' && anyHitOrder !== 'near' && anyHitOrder !== 'larger') {
         throw new RangeError(`traceModuleWgsl: anyHitOrder must be 'far', 'near' or 'larger', got ${String(anyHitOrder)}`);
     }
@@ -1729,7 +1747,7 @@ export interface BatchKernelOptions {
     readonly positionLayout?: PositionLayout;
     /** The trace module's node format (`TraceModuleOptions.nodeFormat`). Default `'quantized'`. */
     readonly nodeFormat?: NodeFormat;
-    /** The any-hit walk's child order (`TraceModuleOptions.anyHitOrder`). Default `'far'`. */
+    /** The any-hit walk's child order (`TraceModuleOptions.anyHitOrder`). Default {@link defaultAnyHitOrder}. */
     readonly anyHitOrder?: AnyHitOrder;
     /** How the walk decodes quantized nodes (`TraceModuleOptions.quantizedDecode`). Default `'exact'`. */
     readonly quantizedDecode?: QuantizedDecode;

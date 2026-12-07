@@ -208,7 +208,7 @@ export interface TraceBatchKernelOptions {
     readonly positionLayout?: PositionLayout;
     /** The scenes' node format, compiled in. Default `'quantized'` (`DEFAULT_NODE_FORMAT`), as scenes are by default; a kernel refuses a scene of the other format. */
     readonly nodeFormat?: NodeFormat;
-    /** The any-hit walk's child order, compiled in (`AnyHitOrder`). Default `'far'` (best for rays from surfaces); `'larger'` for rays from outside the geometry or across open space. */
+    /** The any-hit walk's child order, compiled in (`AnyHitOrder`). Default `defaultAnyHitOrder`: `'larger'` for binary nodes, `'far'` for wide ones; `'far'` is faster for shadow rays from surfaces through a merged tree. */
     readonly anyHitOrder?: AnyHitOrder;
     /** How the walk decodes quantized nodes, compiled in (`QuantizedDecode`). Default `'exact'`; `'folded'` is the measured lever (quantized nodes only). */
     readonly quantizedDecode?: QuantizedDecode;
