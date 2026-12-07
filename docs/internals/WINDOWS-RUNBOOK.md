@@ -372,7 +372,7 @@ Other rules, measured and not recommended: every tie right (the same on outside 
 
 To reproduce: `node --experimental-transform-types --no-warnings --import ./compare/node/register.mjs compare/node/closest-ties.ts furnished-room torus-knot sponza bistro-interior --rules left,face-right,right,larger,hybrid` (CPU), and `BVH_PAGE_QUERY='scene=furnished-room&full&counts' pnpm examples:smoke --filter compare-gpu --gpu nvidia` with and without `&nodeFormat=f32` (GPU).
 
-## 15. The triangle test's fast path, and the furnished room from inside. Apple M5, 2026-11-30; the RTX 3060 and the Intel UHD still to run
+## 15. The triangle test's fast path, and the furnished room from inside. Apple M5, 2026-11-30; RTX 3060 and Intel UHD, 2026-12-06
 
 Merged as PR #17 on 2026-12-04 and released in 0.1.3 (`aa415d5`; before it, `69d59a1`), without the Windows runs below, which are still owed. `compare/RESULTS.md` had ours at 0.84-0.86x three-mesh-bvh/webgpu on the furnished room's closest hits from inside, cause open. The M5 shows the same gap (0.87x), so it was looked for there.
 
@@ -408,7 +408,56 @@ and the same three `compare-gpu` runs on `69d59a1` for the before column, two ru
 
 **Measured on the M5 and not built** (`docs/performance/memory.mdx`, "Measured and not taken"): larger leaves by collapsing subtrees (`?leaf=4`: 11% of Sponza's bytes for 0.92-0.96x closest hits), and a 40-byte triangle record read as scalars (12% for 0.93-0.96x; a throwaway patch, not kept).
 
-## 16. The CPU ray walk and `/three`'s shared positions. Apple M5, 2026-12-01; the i9 and Chrome still to run
+### Windows result: RTX 3060 Laptop and Intel UHD (i9-11900H laptop), 2026-12-06 (issue #25, Pass A)
+
+Before = `69d59a1` (the parent of `aa415d5`), After = `fad485d` (main with #17 merged). Main has moved since (to `a70746c`, 0.1.3), but nothing after `fad485d` touches the GPU walk or the triangle test, so this holds for 0.1.3. Two pinned worktrees, Chrome 158 headless, D3D12.
+
+**Verdict: #17 stays.** The oracle counts are identical before and after on both GPUs, and no ray set is slower beyond run-to-run noise.
+
+**Correctness (both commits, both GPUs): ran and passed.** `trace-oracle, trace-inline, query-oracle, sdf-oracle, three-trace`: all pass. Every non-timing field is the same before and after on each GPU (14,023 trace-oracle fields, `maxTError` included; 520 query-oracle, 542 sdf-oracle, 116 three-trace, 484 trace-inline). trace-oracle, 63 variants:
+
+| GPU | Slips | Mismatches (with hooks) | One-ulp seam leaks: slipped / any hit / reference misses | exactTMax |
+| --- | --- | --- | --- | --- |
+| RTX 3060 (ampere), before and after | 0 | 0 | 1,312,846 / 1,312,846 / 216,700 | 1,954,827 rays, 0 lost, 0 moved |
+| Intel UHD (gen-12lp), before and after | 0 | 0 | 1,072,926 / 1,072,926 / 216,700 | 1,954,827 rays, 0 lost, 0 moved |
+
+Per variant: `bench/results/pr17-trace-oracle-windows.md`. `pnpm test` on After: 101 files, 1,010 tests pass (on a quiet machine; under heavy load from other sessions it failed once and timed out a worker once).
+
+**Speed, `compare-gpu`, RTX 3060 only: ran.** `full`, B A B A per scene, each run started under 55 °C with nothing else on the GPU. Ours in Mrays/s, run 1 / run 2, and ours over three-mesh-bvh/webgpu:
+
+| Scene, rays | Before | After | Change | Ours / tmbvh, before → after |
+| --- | --- | --- | --- | --- |
+| Room, closest, outside | 339.3 / 348.3 | 394.0 / 397.2 | +15.1% | 2.39-2.44 → 2.67-2.73 |
+| Room, closest, inside | 113.3 / 114.4 | 125.7 / 126.2 | +10.6% | 0.87-0.90 → 0.98-1.03 |
+| Room, any, outside | 235.6 / 236.2 | 260.6 / 261.5 | +10.7% | 0.34-0.37 → 0.40-0.41 |
+| Room, any, inside | 283.0 / 281.2 | 299.1 / 300.7 | +6.3% | 0.84-0.86 → 0.90-0.91 |
+| Sponza, closest, outside | 128.2 / 129.0 | 134.8 / 134.9 | +4.9% | 1.29-1.32 → 1.32-1.36 |
+| Sponza, closest, inside | 96.2 / 98.5 | 103.4 / 102.5 | +5.7% | 1.53-1.54 → 1.52-1.67 |
+| Sponza, any, outside | 213.4 / 209.8 | 219.8 / 211.9 | +2.0% | 1.16-1.17 → 1.18-1.20 |
+| Sponza, any, inside | 158.5 / 157.4 | 158.3 / 166.5 | +2.8% | 1.19-1.25 → 1.26-1.35 |
+| Knot, closest, outside | 95.3 / 99.1 | 105.3 / 102.7 | +7.0% | 1.39-1.48 → 1.47-1.51 |
+| Knot, closest, inside | 106.1 / 102.6 | 107.6 / 109.6 | +4.1% | 1.46 → 1.63-1.66 |
+| Knot, any, outside | 132.8 / 132.3 | 128.5 / 132.2 | -1.6% | 1.50-1.58 → 1.45-1.56 |
+| Knot, any, inside | 133.9 / 143.9 | 141.0 / 139.9 | +1.1% | 1.63-1.82 → 1.47-1.68 |
+
+The one minus (knot, any, outside) is inside the spread between runs of the same commit. Every answer of ours is checked; three-mesh-bvh's few disagreements (Sponza 1 / 3 / 6, knot 3) are the same on both commits. The room's closest hits from inside are at 0.98-1.03x three-mesh-bvh now (0.85x on the RTX before #17). Rows: `bench/results/pr17-compare-gpu-windows.csv`.
+
+**Surface-ray pages (section 2a), RTX 3060: ran.** Merged-tree and instanced-tree rates, median of the page's 5 rounds. Bistro interior, once per commit: After faster on every set (+3.4% to +16.2%). Sponza, two pairs: the first pair, run 90 minutes apart, read After 0.4-7.6% slower; the second, back to back (after, then before), read After +1.5% to +6.1% on every set. Before alone moved by up to 9% between its two runs, so the first pair's gap is drift, not #17. Sponza, Mrays/s:
+
+| Tree, rays | Before 1 | After 1 | After 2 | Before 2 |
+| --- | --- | --- | --- | --- |
+| instanced, surface, closest | 38.5 | 36.2 | 37.2 | 35.5 |
+| merged, surface, closest | 65.3 | 62.2 | 64.0 | 61.2 |
+| instanced, surface, any | 141.5 | 138.5 | 136.0 | 131.7 |
+| merged, surface, any | 203.3 | 202.5 | 209.3 | 198.2 |
+| instanced, air grid, closest | 103.1 | 95.3 | 98.2 | 96.8 |
+| merged, air grid, closest | 143.5 | 138.2 | 140.9 | 138.7 |
+| instanced, air grid, any | 214.7 | 208.3 | 211.3 | 204.2 |
+| merged, air grid, any | 268.9 | 260.7 | 259.8 | 245.0 |
+
+Rows appended to `bench/results/trace.csv`. Two things to know when re-running: the surface pages could not see the models through `webgpu-ddgi/assets/downloads` because that folder is a junction here and the test server's file listing does not follow junctions (set `BVH_ASSETS_DIR` to the real folder, `gi/assets`); and the laptop went to standby during one run, which hung the page until its 30-minute timeout (that run was thrown away).
+
+## 16. The CPU ray walk and `/three`'s shared positions. Apple M5, 2026-12-01; i9 and Chrome, 2026-12-07
 
 In 0.1.3 (CPU only, no walk change on the GPU, so nothing here gates anything). `CpuMeshBvh`'s raycasts run `src/query/mesh-ray-walk.ts`, and `/three` builds `corners: 'positions'` by default (`compare/RESULTS.md`, "CPU ray walk and the three default").
 
@@ -419,3 +468,46 @@ pnpm examples:dev                                  # then /compare/raycast/ in C
 ```
 Report the "CPU raycasts" tables and the refit column. The docs' CPU ray rows (`docs/performance/comparison.mdx`) are rewritten from this run, not before.
 
+### Windows result: i9-11900H, Node 24.13.1 and Chrome 158, 2026-12-07 (issue #25, Pass B)
+
+`pnpm compare:node --no-scene` ran on `077efc5` (the PR #21 branch, before it merged). Nothing the mesh rows use has changed since, so they stand for main. `pnpm compare:node --scenes torus-knot --no-memory` ran again on main `a70746c`, because PR #22 changed how `ours-refit` is measured. Full output of both runs: `bench/results/compare-windows.md` and `.csv`. Node runs: ran and passed (every answer agrees with ours). Ours = `@pmndrs/bvh` (tinybvh), positions = `corners: 'positions'`, quantized = `corners: 'positions', nodeFormat: 'quantized'`, SAH = three-mesh-bvh SAH; ratios are over ours.
+
+**CPU raycasts, Node (rays/s; first/outside, first/inside, all/outside, all/inside):**
+
+| Scene | ours | positions | quantized | three-mesh-bvh SAH |
+| --- | --- | --- | --- | --- |
+| Knot | 431 k, 425 k, 191 k, 245 k | 0.99x, 1.01x, 0.98x, 1.08x | 0.98x, 0.98x, 0.98x, 1.07x | 0.77x, 0.78x, 0.85x, 0.95x |
+| Room | 1.12 M, 933 k, 396 k, 600 k | 0.98x, 1.00x, 0.96x, 0.98x | 0.91x, 0.96x, 0.96x, 0.95x | 0.38x, 0.48x, 0.67x, 0.65x |
+| Sponza | 511 k, 307 k, 85 k, 138 k | 0.99x, 0.95x, 1.02x, 0.92x | 0.92x, 0.97x, 1.01x, 0.99x | 0.51x, 0.48x, 0.74x, 0.83x |
+
+Three-mesh-bvh SAH was 1.14-1.47x our CPU ray rate on the knot and the room in the earlier i9 run; it is now 0.38-0.95x.
+
+**Box, sphere, closest-point queries, Node (queries/s):**
+
+| Scene | ours | positions | quantized | three-mesh-bvh SAH |
+| --- | --- | --- | --- | --- |
+| Knot | 701 k, 1.07 M, 99.7 k | 0.98x, 0.93x, 1.00x | 1.01x, 0.97x, 0.95x | 0.43x, 0.53x, 0.68x |
+| Room | 934 k, 2.31 M, 357 k | 0.98x, 1.00x, 1.04x | 1.04x, 1.08x, 0.83x | 0.37x, 0.28x, 0.64x |
+| Sponza | 595 k, 942 k, 170 k | 0.97x, 0.99x, 0.96x | 1.01x, 1.09x, 0.96x | 0.39x, 0.51x, 0.58x |
+
+**Build, refit, memory, Node:**
+
+| Scene | ours | positions | quantized | three-mesh-bvh SAH |
+| --- | --- | --- | --- | --- |
+| Knot | 42.9 ms, 7.17 ms, 8.0 MiB | 0.96x, 0.85x, 0.62x | 1.18x, 1.06x, 0.42x | 2.62x, 0.54x, 0.11x |
+| Room | 140 ms, 22.6 ms, 20.1 MiB | 0.92x, 0.81x, 0.59x | 0.95x, 0.94x, 0.41x | 2.55x, 0.47x, 0.11x |
+| Sponza | 3,248 ms, 639 ms, 460 MiB | 0.96x, 0.79x, 0.62x | 1.04x, 0.90x, 0.42x | 2.69x, 0.40x, 0.11x |
+
+**Scene rows, `ours-refit` (main `a70746c`, knot run; another session had the CPU at about 50%):** `CpuSceneBvh.refitInstances` updates 10,000 objects in 7.02 ms (0.21x a rebuild, `setInstances`) and 100,000 in 148 ms (0.26x), against three-mesh-bvh ObjectBVH 14.7 ms and 217 ms; queries after a refit run at 0.94-1.01x (10k) and 0.75-1.12x (100k) of a rebuilt tree. The knot's mesh rows from this loaded run are 6-35% under run 1 (ours rays 360 k against 431 k first/outside, box queries 454 k against 701 k) and are not used; the ratios within that run are the ones to read for refit.
+
+For the `/three` `nodeFormat` default: quantized holds 0.41-0.42x of ours' memory (0.66-0.68x of positions'), rays at 0.91-1.07x ours, box and sphere queries at 0.97-1.09x; closest-point loses 4-17% (the room is the worst, 0.83x).
+
+**Chrome (`/compare/raycast/`, the user's Chrome, visible tab, `077efc5`): knot and room ran; Sponza partly.** CPU rays/s, every answer agrees with ours:
+
+| Scene | ours | positions | quantized | three-mesh-bvh SAH |
+| --- | --- | --- | --- | --- |
+| Knot | 427 k, 390 k, 176 k, 242 k | 0.99x, 0.99x, 1.15x, 0.97x | 0.98x, 0.96x, 1.14x, 0.96x | 0.81x, 0.69x, 1.04x, 0.98x |
+| Room | 975 k, 872 k, 306 k, 506 k | 1.02x, 0.89x, 0.92x, 1.00x | 0.95x, 0.92x, 1.00x, 0.99x | 0.37x, 0.52x, 0.83x, 0.77x |
+| Sponza (first/outside only) | 247 k | 1.23x | 1.31x | 1.00x |
+
+Chrome's timer is 0.1 ms here (no cross-origin isolation), so close runs land on the same value: ours and SAH both read 246.7 k on Sponza for that reason. Sponza was stopped after 45 minutes, with first/outside done: the page runs three's and Babylon's no-tree raycasts over 5.7 M triangles for each set, about 25 minutes a set. The knot's GPU batch on Chrome's default adapter: ours 71.4 / 97.6 Mrays/s closest / any against three-mesh-bvh/webgpu 50.6 / 64.5. The room's GPU batch read exactly the same for both libraries and is not used.
