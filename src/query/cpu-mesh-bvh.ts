@@ -1055,7 +1055,18 @@ export class CpuMeshBvh<Hit = BvhRaycastHit> {
             }
             root = slotIndex(view, root * 2);
         }
-        if (callback(0, false, Float32Array.from(this.layout.bounds.subarray(0, 6)), splitAxis(root), 0)) return;
+        // The root's box is the union of its two children's boxes as the walk reads them, not the
+        // stored bounds: quantized child boxes are rounded outward on their parent's grid, so they can
+        // reach a few ulps past the exact bounds, and three-mesh-bvh's validateBounds (parent holds child)
+        // would then fail on a tree that is correct. For f32 nodes the union is the bounds.
+        const rootBox = new Float32Array(6);
+        readSlotBox(view, root * 2, left);
+        readSlotBox(view, root * 2 + 1, right);
+        for (let i = 0; i < 3; i++) {
+            rootBox[i] = Math.min(left[i], right[i]);
+            rootBox[i + 3] = Math.max(left[i + 3], right[i + 3]);
+        }
+        if (callback(0, false, rootBox, splitAxis(root), 0)) return;
         // Child slots and their depths, right pushed first so left comes out first.
         const slots = [root * 2 + 1, root * 2];
         const depths = [1, 1];

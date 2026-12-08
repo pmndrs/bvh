@@ -5,6 +5,16 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **`/three` builds quantized nodes by default** (`nodeFormat: 'quantized'` in `computeBoundsTree`, `new BvhBoundsTree` and
+  `GenerateMeshBvhWorker`; `'f32'` gives the old 64-byte nodes). With shared positions it holds 0.66-0.68x the bytes of
+  `'f32'` nodes (Sponza 191.8 MiB against 284.4); the answers are the same. On the i9 (issue #25) rays run at 0.89-1.07x
+  and box and sphere queries at 0.97-1.09x; closest-point queries are 4-17% slower and a refit takes about 1.4 times as
+  long. A given `layout` (a file, `MeshBVH.deserialize`) keeps its own format, so a three-mesh-bvh file keeps its exact boxes.
+- **`CpuMeshBvh.traverseNodes` gives the root the union of its children's boxes** as the walk reads them, not the stored
+  bounds. Quantized child boxes are rounded outward and could reach a few ulps past the bounds, so `validateBounds` failed
+  on a correct quantized tree, and so did three-mesh-bvh's own `validateBounds` on a tree written by `MeshBVH.serialize`.
+  For f32 nodes nothing changes.
+
 ## 0.1.3
 
 - **`SceneTrees.trimTriangles()`** packs the triangle buffer as `trim()` packs the node buffer: at the next quiet update
