@@ -5,6 +5,13 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **Any-hit rays visit the larger child first by default** (`anyHitOrder: 'larger'`, in place of `'far'`), wherever
+  that walk exists: binary nodes, `f32` or quantized. The wide formats and `quantizedDecode: 'folded'` keep `'far'`
+  (`defaultAnyHitOrder` says which a module gets). Answers are unchanged; only the work per ray changes. On the RTX
+  3060 (issue #25) larger-first was 3.4x far-first on rays entering the furnished room and 1.02-1.49x on instanced
+  and air-grid rays through Sponza and Bistro. The one loss: shadow rays from surfaces through a merged tree run at
+  0.82-0.88x, so a pass like that can set `anyHitOrder: 'far'`. The CPU tracer's default stays `'far'` (unmeasured).
+
 ## 0.1.3
 
 - **`SceneTrees.trimTriangles()`** packs the triangle buffer as `trim()` packs the node buffer: at the next quiet update
