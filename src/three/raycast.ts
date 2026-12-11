@@ -203,10 +203,19 @@ export interface BvhBoundsTreeOptions {
      */
     readonly corners?: CpuMeshBvhCorners;
     /**
-     * How the tree keeps its nodes (`CpuMeshBvh`'s option): `'f32'` (the
-     * default, 64 bytes per node) or `'quantized'` (32 bytes per node, boxes a
-     * little looser). The answers are the same; a refit takes about 1.4 times
-     * as long, and the boxes `shapecast` hands out are the looser ones.
+     * How the tree keeps its nodes (`CpuMeshBvh`'s option): `'quantized'`
+     * (32 bytes per node, boxes a little looser) or `'f32'` (64 bytes per
+     * node). Default `'quantized'` for a tree built here or by
+     * `GenerateMeshBvhWorker`; a given `layout` (a file, `MeshBVH.deserialize`)
+     * keeps the format it is in, as `corners` does. The answers are the same; with quantized nodes a refit
+     * takes about 1.4 times as long, and the boxes `shapecast` hands out are
+     * the looser ones.
+     *
+     * Why quantized by default (issue #25; i9-11900H, Node 24, 2026-12-06):
+     * with shared positions it holds 0.66-0.68x the bytes of `'f32'` nodes
+     * (Sponza 191.8 MiB against 284.4), rays run at 0.89-1.07x and box and
+     * sphere queries at 0.97-1.09x. Closest-point queries are 4-17% slower;
+     * set `'f32'` where those dominate.
      */
     readonly nodeFormat?: 'f32' | 'quantized';
     /**
@@ -523,8 +532,11 @@ export class BvhBoundsTree extends CpuMeshBvh<BvhBoundsTreeHit> {
             corners ??= 'positions';
             layout = CpuMeshBvh.buildLayout(input, builder, { ...buildOptions, corners });
         }
-        super(layout, { source: input, corners, nodeFormat: options.nodeFormat });
-        this.buildOptions = { ...buildOptions, corners, nodeFormat: options.nodeFormat };
+        // Quantized nodes by default for a tree built here (see `BvhBoundsTreeOptions.nodeFormat`); a given layout
+        // keeps its own format, so a three-mesh-bvh file keeps its exact boxes and one of ours its packed nodes.
+        const nodeFormat = options.nodeFormat ?? (options.layout ? (options.layout.nodeFormat === 'quantized' ? 'quantized' : 'f32') : 'quantized');
+        super(layout, { source: input, corners, nodeFormat });
+        this.buildOptions = { ...buildOptions, corners, nodeFormat };
         this.builder = options.builder ?? null;
         this.geometry = geometry;
         this.position = snapshot.position;

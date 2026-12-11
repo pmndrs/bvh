@@ -10,7 +10,6 @@
 import { BackSide, BoxGeometry, type BufferGeometry, DoubleSide, FrontSide, type Intersection, Mesh, MeshBasicMaterial, Ray, Raycaster, SphereGeometry, TorusKnotGeometry, Vector3 } from 'three';
 import { getTriangleHitPointInfo as tmbGetTriangleHitPointInfo } from 'three-mesh-bvh';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { GPU_LAYOUT_NODE_WORD, GPU_LAYOUT_NODE_WORDS } from '../gpu-layout.ts';
 import { CpuMeshBvh } from '../query/cpu-mesh-bvh.ts';
 import { createRandom } from '../trace/oracle-fixtures.ts';
 import { GenerateMeshBvhWorker } from './generate.ts';
@@ -38,12 +37,12 @@ afterEach(() => {
 });
 
 /** The largest leaf in a tree. */
+// Through the node walk, so it reads f32 and quantized nodes alike (/three builds quantized ones by default).
 function largestLeaf(tree: CpuMeshBvh<unknown>): number {
-    const words = new Uint32Array(tree.layout.nodes);
     let largest = 0;
-    for (let node = 0; node < tree.nodeCount; node++) {
-        largest = Math.max(largest, words[node * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.leftCount], words[node * GPU_LAYOUT_NODE_WORDS + GPU_LAYOUT_NODE_WORD.rightCount]);
-    }
+    tree.traverseNodes((_depth, isLeaf, _box, _offset, count) => {
+        if (isLeaf) largest = Math.max(largest, count);
+    });
     return largest;
 }
 
@@ -244,8 +243,8 @@ describe('where a built tree keeps its corners', () => {
     it("keeps 32-byte nodes with nodeFormat: 'quantized', built here or in a worker, with the same hits before and after a refit", async () => {
         const make = () => new TorusKnotGeometry(1, 0.3, 48, 8);
         const geometries = [make(), make(), make()];
-        const exact = computeBoundsTree.call(geometries[0]);
-        const packed = computeBoundsTree.call(geometries[1], { nodeFormat: 'quantized' });
+        const exact = computeBoundsTree.call(geometries[0], { nodeFormat: 'f32' });
+        const packed = computeBoundsTree.call(geometries[1]); // quantized is the default
         const worked = await new GenerateMeshBvhWorker().generate(geometries[2], { nodeFormat: 'quantized' });
         for (const tree of [packed, worked]) {
             expect(tree.layout.nodeFormat).toBe('quantized');

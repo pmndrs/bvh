@@ -28,10 +28,12 @@ const root = (helper: BVHHelper): Drawn => helper.children[0] as unknown as Draw
 /** Line segments drawn (two indices each). */
 const segments = (helper: BVHHelper): number => root(helper).geometry.index!.count / 2;
 
-function twoTriangleMesh(): Mesh {
+// f32 nodes, so the corners below are exact. The default quantized nodes round each box outward by a step of
+// its parent's grid (a flat box gets z = +-8e-31): the last test checks those against these.
+function twoTriangleMesh(nodeFormat: 'f32' | 'quantized' = 'f32'): Mesh {
     const geometry = new BufferGeometry();
     geometry.setAttribute('position', new BufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 10, 0, 0, 11, 0, 0, 10, 1, 0]), 3));
-    setBoundsTree(geometry, new BvhBoundsTree(geometry, { maxLeafSize: 1 }));
+    setBoundsTree(geometry, new BvhBoundsTree(geometry, { maxLeafSize: 1, nodeFormat }));
     return new Mesh(geometry);
 }
 
@@ -64,6 +66,15 @@ describe('BVHHelper', () => {
         expect(segments(helper)).toBe(12);
         const rootBox = root(helper).geometry.getAttribute('position');
         expect([rootBox.getX(0), rootBox.getY(0), rootBox.getX(7), rootBox.getY(7)]).toEqual([0, 0, 11, 1]);
+    });
+
+    it('draws the boxes of the default quantized tree within one grid step of the exact ones', () => {
+        const exact = root(new MeshBVHHelper(twoTriangleMesh('f32'))).geometry.getAttribute('position');
+        const packed = root(new MeshBVHHelper(twoTriangleMesh('quantized'))).geometry.getAttribute('position');
+        expect(packed.count).toBe(exact.count);
+        for (let i = 0; i < exact.count; i++) {
+            for (const axis of ['getX', 'getY', 'getZ'] as const) expect(Math.abs(packed[axis](i) - exact[axis](i))).toBeLessThan(1e-3); // the grid step of an 11-unit box is 2.4e-4
+        }
     });
 
     it('matches the node counts of a larger tree at every depth', () => {
