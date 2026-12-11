@@ -91,6 +91,7 @@ export {
     batchEntryWgsl,
     batchKernelWgsl,
     closestPointKernelWgsl,
+    defaultAnyHitOrder,
     HIT_RECORD_BYTES,
     HIT_RECORD_COMPACT_BYTES,
     HIT_RECORD_COMPACT_WORD,

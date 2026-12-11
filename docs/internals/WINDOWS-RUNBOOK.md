@@ -457,6 +457,21 @@ The one minus (knot, any, outside) is inside the spread between runs of the same
 
 Rows appended to `bench/results/trace.csv`. Two things to know when re-running: the surface pages could not see the models through `webgpu-ddgi/assets/downloads` because that folder is a junction here and the test server's file listing does not follow junctions (set `BVH_ASSETS_DIR` to the real folder, `gi/assets`); and the laptop went to standby during one run, which hung the page until its 30-minute timeout (that run was thrown away).
 
+**Wide nodes (section 2d), RTX 3060: the gate fails here too.** The same six surface pages ran section 8, so these are three runs per scene on each commit, not a separate pass; their rows are in `bench/results/trace.csv` (`wide_*_over_f32`). Closest-hit rate over `f32`, median of the page's rounds, the After runs (Sponza two runs, Bistro interior one; the Before runs read the same within run-to-run spread):
+
+| Format | Sponza instanced, surface / air grid | Sponza merged, surface / air grid | Bistro instanced, surface / air grid | Bistro merged, surface / air grid |
+| --- | --- | --- | --- | --- |
+| `bvh4` | 0.74-0.90 / 0.81 | 1.38-1.41 / 1.00-1.19 | 0.67 / 0.77 | 0.99 / 1.08 |
+| `bvh4` folded | 0.79-0.94 / 0.86 | 1.29-1.33 / 0.91-1.15 | 0.69 / 0.81 | 1.01 / 1.10 |
+| `bvh4` single loop | 1.03 / 0.92 | 1.12-1.45 / 0.97-1.01 | 0.77 / 0.80 | 0.97 / 1.01 |
+| `cwbvh8` | 0.68-0.71 / 0.67-0.85 | 1.02-1.09 / 0.95-0.96 | 0.64 / 0.72 | 1.24 / 1.17 |
+| `cwbvh8` folded | 0.75-0.79 / 0.72 | 1.13-1.14 / 1.01 | 0.65 / 0.75 | 1.27 / 1.20 |
+| `cwbvh8` workgroup stack | 0.72-0.74 / 0.67 | 1.15-1.47 / 0.93-0.96 | 0.64 / 0.73 | 1.29 / 1.17 |
+
+The gate is at least 1.3x closest-hit on every incoherent set on both machines. No format reaches it on the RTX: every instanced set is slower than `f32` (0.64-1.03x), and no format clears 1.3x on both incoherent sets of even one merged scene. With the M5's 0.88-0.97x on incoherent instanced rays (`design/wide-nodes.md`), BVH2 stays the default. Every wide answer matched `f32` (the page fails otherwise). DXC compile times (`trace-wide-compile`) were not re-run.
+
+**Any-hit child order on the same pages** (`any_larger_over_far`, After runs, Sponza / Bistro interior): instanced surface 1.05 / 1.21, instanced air grid 1.36 / 1.49, merged air grid 1.02-1.10 / 1.05, merged surface 0.88 / 0.82. Larger-first wins every set but surface rays through a merged tree, where it loses 12-18%.
+
 ## 16. The CPU ray walk and `/three`'s shared positions. Apple M5, 2026-12-01; i9 and Chrome, 2026-12-07
 
 In 0.1.3 (CPU only, no walk change on the GPU, so nothing here gates anything). `CpuMeshBvh`'s raycasts run `src/query/mesh-ray-walk.ts`, and `/three` builds `corners: 'positions'` by default (`compare/RESULTS.md`, "CPU ray walk and the three default").

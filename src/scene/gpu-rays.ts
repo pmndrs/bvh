@@ -131,7 +131,7 @@ export interface GpuRaysOptions {
     readonly timestamps?: boolean;
     /** The triangle filter (`bvhTrianglePasses`), compiled in; default every triangle blocks. */
     readonly triangleFilter?: string;
-    /** The any-hit walk's child order, compiled in. Default `'far'`. */
+    /** The any-hit walk's child order, compiled in. Default `defaultAnyHitOrder`: `'larger'` for binary nodes, `'far'` for wide ones. */
     readonly anyHitOrder?: AnyHitOrder;
 }
 

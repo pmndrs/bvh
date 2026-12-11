@@ -27,7 +27,8 @@ describe('quantizedDecode in the WGSL', () => {
     });
 
     it("'folded' changes only the inner-node step and the instance entry, and adds its loaders", () => {
-        const exact = traceModuleWgsl({ triangleLeaves: 'indexed' });
+        // The folded decode has no 'larger' walk, so it defaults to 'far': compare with the exact decode's 'far'.
+        const exact = traceModuleWgsl({ triangleLeaves: 'indexed', anyHitOrder: 'far' });
         const folded = traceModuleWgsl({ triangleLeaves: 'indexed', quantizedDecode: 'folded' });
         for (const name of ['bvhWalkClosest', 'bvhWalkAny']) {
             const text = walkText(folded, name);

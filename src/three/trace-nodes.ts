@@ -112,7 +112,7 @@ export interface BvhTraceNodesOptions {
     readonly triangleFilter?: string;
     /** As `traceModuleWgsl`'s `rayMasks`. Default true: the `*Masked` helpers exist. */
     readonly rayMasks?: boolean;
-    /** As `traceModuleWgsl`'s `anyHitOrder`: the any-hit walk's child order. Default `'far'`; `'larger'` for rays from outside the geometry. */
+    /** As `traceModuleWgsl`'s `anyHitOrder`: the any-hit walk's child order. Default `defaultAnyHitOrder`: `'larger'` for binary nodes; `'far'` for shadow rays from surfaces through a merged tree. */
     readonly anyHitOrder?: AnyHitOrder;
     /**
      * As `traceModuleWgsl`'s `queries`: the module also has the spatial queries,
