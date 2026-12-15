@@ -5,6 +5,8 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+## 0.1.4
+
 - **`stackStorage: 'function' | 'private'`** (`TraceModuleOptions`, `TraceBatchKernel`; pathtracer #50, P1.11). `'private'` moves the
   walks' own stack (binary walk, both levels; BVH4 `'single'`; the wide formats' top-level walks) from a function-scope array to
   one module-private array per query kind (`bvhStackClosest`, `bvhStackAny`), because WGSL zero-fills a function-scope array at
