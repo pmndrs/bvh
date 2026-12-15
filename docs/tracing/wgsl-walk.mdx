@@ -106,6 +106,7 @@ Masks and the filter are on [Masks, the triangle filter and materials](/concepts
 | `rayMasks` | `true` | `false` compiles masks out. |
 | `triangleLeaves`, `positionLayout`, `nodeFormat` | records, `vec4`, `'quantized'` | Must match the scene. A scene's defaults are the same, so a scene and a walk made without these options agree. |
 | `anyHitOrder` | `'far'` | Which child any hit enters first: `'far'`, `'near'` or `'larger'` (below). |
+| `stackStorage` | `'function'` | Where the walks' own stack lives: `'function'` is an array in each walk function, which WGSL zero-fills at every call; `'private'` is one module-level array per query kind, zero-filled once per invocation. Same hits. Not measured as a default yet (pathtracer issue #50, P1.11). |
 | `quantizedDecode` | `'exact'` | How quantized nodes become distances: `'exact'` decodes each plane, `'folded'` folds the frame into the ray once per instance (below). Not measured on a GPU yet; quantized nodes only, not with `anyHitOrder: 'larger'`. |
 
 Compile the walk for the scene it reads:

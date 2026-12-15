@@ -77,6 +77,7 @@ import { makePlacementRays, rayProblems, tileGrid } from './rc-rays.ts';
 import { makeProbeGrid, makeProbeRays as makeGridRays, makeSphereDirections } from './rays.ts';
 import { fullBrowserVersion, requestBenchDevice } from './run.ts';
 import { findManifest, loadBenchScene } from './scene-source.ts';
+import { runStackStorageSection, STACK_FORMATS, type StackFormat, type StackStorageResult } from './stack-storage-bench.ts';
 import { runWideNodesSection, type WideNodesResult } from './wide-nodes-bench.ts';
 import { compareBlocked, compareHitRecords, makeVariantProbeRays, probeOrigins, summariseCounts, surfaceProbes, type CountSummary, type HitAgreement } from './surface-ray-variants.ts';
 
@@ -1087,6 +1088,19 @@ export async function runSurfaceRaysPage(sceneId: string): Promise<void> {
                 });
             }
 
+            // 10 (opt-in, `?stack=1`): the walks' stack as a function-scope array against a module-private one (stack-storage-bench.ts).
+            // `?stackFormats=f32,bvh4` limits the formats. Pair it with `?skip=hit-record,leaves,combined,folded,any-order,wide,nodes` for a run of this section alone.
+            let stackStorage: StackStorageResult | null = null;
+            const query = new URLSearchParams(location.search);
+            if (query.get('stack') === '1') {
+                const primaryRays = makePlacementRays({ position: camera.position, target: camera.target, fovYDeg: camera.fovYDeg }, { width: RC_VIEW.width, height: RC_VIEW.height, tileSize: 1 }, RC_HALTON_FIRST_INDEX);
+                const primary = { name: 'primary', buffer: uploadRays(device, 'stack primary rays', primaryRays), count: primaryRays.length / RAY_FLOATS };
+                gpuBuffers.push(primary.buffer);
+                const wanted = (query.get('stackFormats') ?? '').split(',').filter((name) => name.length > 0);
+                const formats = wanted.length > 0 ? STACK_FORMATS.filter((format) => wanted.includes(format)) : STACK_FORMATS;
+                stackStorage = await runStackStorageSection({ device, sceneId, geometries, instances, build, sets: [primary, ...sets], timer, profile, progress, sceneBuffers, extraKernels, gpuBuffers, formats: formats as readonly StackFormat[] });
+            }
+
             data = {
                 benchmark: 'surface-rays',
                 scene: sceneId,
@@ -1111,6 +1125,7 @@ export async function runSurfaceRaysPage(sceneId: string): Promise<void> {
                 ...(runFolded ? { foldedDecode } : {}),
                 ...(runOrders ? { anyHitOrder } : {}),
                 ...(wideNodes ? { wideNodes } : {}),
+                ...(stackStorage ? { stackStorage } : {}),
             };
 
             // The verdict is correctness only.
@@ -1144,6 +1159,9 @@ export async function runSurfaceRaysPage(sceneId: string): Promise<void> {
             }
             for (const entry of wideNodes?.agreement ?? []) {
                 if (entry.different > 0) failures.push(`${entry.layout} nodes change ${entry.different} of ${entry.rays} answers (not ties) on ${entry.tree} ${entry.set} ${entry.mode}`);
+            }
+            for (const entry of stackStorage?.agreement ?? []) {
+                if (entry.different > 0) failures.push(`the private stack changes ${entry.different} of ${entry.rays} answers on ${entry.format} ${entry.tree} ${entry.set} ${entry.mode}`);
             }
             for (const entry of orderAgreement) {
                 if (entry.same !== entry.rays) failures.push(`any-hit order '${entry.order}' blocks differently from 'far' on ${entry.tree} ${entry.set}: ${entry.rays - entry.same} of ${entry.rays} rays`);

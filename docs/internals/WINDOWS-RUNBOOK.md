@@ -526,3 +526,16 @@ For the `/three` `nodeFormat` default: quantized holds 0.41-0.42x of ours' memor
 | Sponza (first/outside only) | 247 k | 1.23x | 1.31x | 1.00x |
 
 Chrome's timer is 0.1 ms here (no cross-origin isolation), so close runs land on the same value: ours and SAH both read 246.7 k on Sponza for that reason. Sponza was stopped after 45 minutes, with first/outside done: the page runs three's and Babylon's no-tree raycasts over 5.7 M triangles for each set, about 25 minutes a set. The knot's GPU batch on Chrome's default adapter: ours 71.4 / 97.6 Mrays/s closest / any against three-mesh-bvh/webgpu 50.6 / 64.5. The room's GPU batch read exactly the same for both libraries and is not used.
+
+## 17. `stackStorage: 'private'`: the walks' stack as a module-private array (owed on D3D12; pathtracer #50, P1.11)
+
+Built on a branch, off by default. WGSL zero-fills a function-scope array at every call; Tint writes the fill out on Metal (`array<uint, 64> stack = {};` at the top of each walk), and ThreeRT reported 0.36-1.5 ms per frame back from one module-private stack. The option moves the binary walk's stack, BVH4 `'single'`'s and the wide top-level walks' to one `var<private>` array per query kind (the nested wide mesh walks already had them). D3D12 is where Tint's robustness and zero-init cost was largest, so this row decides the default there. Nothing here has run on the RTX 3060 or the Intel UHD.
+
+Needs the quiet machine (`BVH_MACHINE_QUIET=1`, nothing else on the GPU), and Chrome stable:
+```
+$env:BVH_MACHINE_QUIET = '1'
+pnpm test:gpu:page trace-oracle --gpu nvidia                                   # default stack; then again with $env:BVH_PAGE_QUERY='stack=private'
+$env:BVH_PAGE_QUERY = 'stack=1&skip=hit-record,leaves,combined,folded,any-order,wide,nodes'
+pnpm test:gpu:page trace-bench-surface-sponza --gpu nvidia --json stack-sponza-1.json     # full profile; repeat 3x, also trace-bench-surface-bistro-interior
+```
+The page prints `stack_private_over_function/<format>/<tree>/<set>/<mode>` (above 1: the private stack is faster) per format (`f32`, `quantized`, `bvh4`, `bvh4-single`, `cwbvh8`). Report the min..max of the three runs' medians, the temperature after the first minute, and whether the oracle's two runs both pass. To see what DXC gets, dump Tint's HLSL: `$env:BVH_CHROME_FLAGS='--enable-logging --v=1 --log-file=C:\temp\dump.log --enable-dawn-features=dump_shaders,disable_symbol_renaming'` with `pnpm test:gpu:page trace-stack-compile --gpu nvidia`, then look for `stack` and `bvhStackClosest` (zero-init is `= (...)0` or `{}` there). Rule: make `'private'` the default for a format only if its closest and any rows are >= 1.0 on both machines and the oracle passes both ways; otherwise it stays an option.
