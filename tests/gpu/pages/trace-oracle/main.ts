@@ -636,6 +636,10 @@ const pageQuery = new URLSearchParams(location.search);
 const profile = pageQuery.get('profile') ?? 'full';
 assert(profile === 'full' || profile === 'ci', `unknown profile "${profile}" (use full or ci)`);
 const sharedRays = Number(pageQuery.get('sharedRays')) || (profile === 'ci' ? CI_SHARED_EDGE_RAYS : DEFAULT_SHARED_EDGE_RAYS);
+/** `?stack=private` compiles every kernel (variants and hooks) with `stackStorage: 'private'` (the walks' module-private stacks); default `'function'`. */
+const stackParam = pageQuery.get('stack') ?? 'function';
+assert(stackParam === 'function' || stackParam === 'private', `unknown stack "${stackParam}" (use function or private)`);
+const stackStorage = stackParam;
 const caseSizes = profile === 'ci' ? CI_CASE_SIZES : FULL_SIZES;
 const hookSizes = profile === 'ci' ? CI_HOOK_SIZES : HOOK_SIZES;
 const seamRays = profile === 'ci' ? CI_SEAM_RAYS : SEAM_RAYS;
@@ -710,6 +714,7 @@ await runGpuTest(async ({ device, log }) => {
             wideStack: variant.wideStack,
             wideWalk: variant.wideWalk,
             wideDecode: variant.wideDecode,
+            stackStorage,
         });
         const results = { cases: {} as Record<string, unknown>, sharedEdges: [] as SharedEdgeReport[] };
         byTest[variant.name] = results;
@@ -844,7 +849,7 @@ await runGpuTest(async ({ device, log }) => {
             ? indexed ? WIDE_INDEXED_HOOK_VARIANT : WIDE_HOOK_VARIANTS[wide]
             : quantized ? (indexed ? QUANTIZED_INDEXED_HOOK_VARIANT : QUANTIZED_HOOK_VARIANT) : indexed ? INDEXED_HOOK_VARIANT : VARIANTS[0];
         for (const hook of buildHookCases(hookSizes)) {
-            const kernel = await TraceBatchKernel.create(device, { label: hook.name, triangleFilter: hook.filterWgsl, rayMasks, triangleLeaves: format.triangleLeaves, nodeFormat: format.nodeFormat ?? 'f32', wideStack: format.wideStack, wideWalk: format.wideWalk, wideDecode: format.wideDecode });
+            const kernel = await TraceBatchKernel.create(device, { label: hook.name, triangleFilter: hook.filterWgsl, rayMasks, triangleLeaves: format.triangleLeaves, nodeFormat: format.nodeFormat ?? 'f32', wideStack: format.wideStack, wideWalk: format.wideWalk, wideDecode: format.wideDecode, stackStorage });
             let scene: TraceSceneData;
             let flagged: number;
             if (merged) {
@@ -894,7 +899,7 @@ await runGpuTest(async ({ device, log }) => {
         if (!byTest[variant.name]) continue;
         slippedTotals[variant.name] = byTest[variant.name].sharedEdges.reduce((sum, report) => sum + report.slipped, 0);
     }
-    log(`profile ${profile}: ${sharedRays} rays per shared-edge scene, ${seamRays} per seam scene, ${caseSizes.randomRays}/${caseSizes.thinBoxRays} per random/thin-box case, ${hookSizes.randomRays}/${hookSizes.thinBoxRays} per hook case`);
+    log(`profile ${profile}, stack ${stackStorage}: ${sharedRays} rays per shared-edge scene, ${seamRays} per seam scene, ${caseSizes.randomRays}/${caseSizes.thinBoxRays} per random/thin-box case, ${hookSizes.randomRays}/${hookSizes.thinBoxRays} per hook case`);
     return {
         profile,
         phaseSeconds,

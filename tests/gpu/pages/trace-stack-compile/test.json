@@ -1,0 +1,5 @@
+{
+    "description": "Compiles the batch kernels (closest and any; f32, quantized, bvh4, bvh4 single loop, cwbvh8) with stackStorage 'function' and 'private', and reports each one's WGSL bytes and compile time. For the shader dumps: BVH_CHROME_FLAGS='--enable-logging --v=1 --log-file=<file> --enable-dawn-features=dump_shaders,disable_symbol_renaming' puts Tint's MSL / HLSL in the log.",
+    "timeoutMs": 120000,
+    "manual": true
+}

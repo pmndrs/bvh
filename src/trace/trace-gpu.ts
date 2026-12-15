@@ -11,7 +11,7 @@
  */
 
 import type { TraceSceneData } from './scene-assembly.ts';
-import { BATCH_PARAMS_BYTES, BATCH_PARAMS_WORD, BATCH_WORKGROUP_SIZE, batchKernelWgsl, closestPointKernelWgsl, hitRecordBytes, WALK_COUNTS_BYTES, type AnyHitOrder, type QuantizedDecode, type WideDecode, type WideStack, type WideWalk } from './wgsl.ts';
+import { BATCH_PARAMS_BYTES, BATCH_PARAMS_WORD, BATCH_WORKGROUP_SIZE, batchKernelWgsl, closestPointKernelWgsl, hitRecordBytes, WALK_COUNTS_BYTES, type AnyHitOrder, type QuantizedDecode, type StackStorage, type WideDecode, type WideStack, type WideWalk } from './wgsl.ts';
 import { CLOSEST_POINT_RECORD_BYTES, POINT_QUERY_BYTES } from './query-wgsl.ts';
 import { RAY_MASK_ALL, DEFAULT_NODE_FORMAT, type NodeFormat, type PositionLayout, type TriangleLeaves } from '../gpu-layout.ts';
 import { RAY_BYTES } from './rays.ts';
@@ -225,6 +225,8 @@ export interface TraceBatchKernelOptions {
     readonly wideWalk?: WideWalk;
     /** Wide formats: `'exact'` (the default) or `'folded'` plane decode (`TraceModuleOptions.wideDecode`). */
     readonly wideDecode?: WideDecode;
+    /** Where the walks' own stack lives, `'function'` (the default) or `'private'` (`TraceModuleOptions.stackStorage`). */
+    readonly stackStorage?: StackStorage;
 }
 
 /**
@@ -254,13 +256,13 @@ export class TraceBatchKernel {
     }
 
     static async create(device: GPUDevice, options: TraceBatchKernelOptions = {}): Promise<TraceBatchKernel> {
-        const { label = 'trace', triangleFilter, rayMasks = true, hitNormal = true, triangleLeaves = 'records', positionLayout = 'vec4', nodeFormat = DEFAULT_NODE_FORMAT, anyHitOrder, quantizedDecode, counters = false, wideStack, wideWalk, wideDecode } = options;
+        const { label = 'trace', triangleFilter, rayMasks = true, hitNormal = true, triangleLeaves = 'records', positionLayout = 'vec4', nodeFormat = DEFAULT_NODE_FORMAT, anyHitOrder, quantizedDecode, counters = false, wideStack, wideWalk, wideDecode, stackStorage } = options;
         const pipelineFor = (mode: 'closest' | 'any') =>
             device.createComputePipelineAsync({
                 label: `${label} batch ${mode}`,
                 layout: 'auto',
                 compute: {
-                    module: device.createShaderModule({ label: `${label} batch ${mode}`, code: batchKernelWgsl(mode, { triangleFilter, rayMasks, hitNormal, triangleLeaves, positionLayout, nodeFormat, anyHitOrder, quantizedDecode, counters, wideStack, wideWalk, wideDecode }) }),
+                    module: device.createShaderModule({ label: `${label} batch ${mode}`, code: batchKernelWgsl(mode, { triangleFilter, rayMasks, hitNormal, triangleLeaves, positionLayout, nodeFormat, anyHitOrder, quantizedDecode, counters, wideStack, wideWalk, wideDecode, stackStorage }) }),
                     entryPoint: 'bvhBatch',
                 },
             });

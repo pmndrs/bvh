@@ -70,6 +70,26 @@ import {
 /** Where the CWBVH walk keeps its stack of node groups (`TraceModuleOptions.wideStack`). */
 export type WideStack = 'private' | 'workgroup';
 
+/** Where a walk's own stack lives (`TraceModuleOptions.stackStorage`): a function-scope array or a module-private one. */
+export type StackStorage = 'function' | 'private';
+
+/** The stack's name in a walk of the given kind. */
+function walkStackName(closest: boolean, storage: StackStorage): string {
+    return storage === 'private' ? (closest ? 'bvhStackClosest' : 'bvhStackAny') : 'stack';
+}
+
+/**
+ * Module-private stacks for the walks `stackStorage: 'private'` covers: one per query kind, so a
+ * triangle filter in a closest-hit walk may itself trace any-hit. Entries are never read before
+ * they are pushed, so the once-per-invocation zero fill is all they need.
+ */
+export function privateStacksWgsl(sizeName: string): string {
+    return `// stackStorage 'private': the walks' stacks at module scope (zero-filled once per invocation, not per call).
+var<private> bvhStackClosest: array<u32, ${sizeName}>;
+var<private> bvhStackAny: array<u32, ${sizeName}>;
+`;
+}
+
 /** Mesh-walk stack entries, per format. `assembleTraceScene` checks every tree against these. */
 export const WIDE_MESH_STACK_SIZE: Record<WideNodeFormat, number> = { bvh4: 64, cwbvh8: 32 };
 
@@ -93,6 +113,8 @@ export interface WideWalkOptions {
     readonly walk: WideWalk;
     /** How child planes are decoded: `'exact'` or `'folded'` (lever L1); see {@link wideEntryWordsWgsl}. */
     readonly decode: WideDecode;
+    /** The top-level walks' (and the BVH4 single walk's) stack: `'function'` (the default) or `'private'`. */
+    readonly stackStorage?: StackStorage;
 }
 
 /** How the wide walks decode a child's planes (`TraceModuleOptions.wideDecode`). */
@@ -330,8 +352,10 @@ fn ${closest ? 'bvhMeshClosest' : 'bvhMeshAny'}(instance: BvhInstance, setup: Bv
  * are the binary walk's references; mesh entries are BVH4 inner child words (node indices, never
  * the marker). The node step is the nested walk's.
  */
-function bvh4SingleWalkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrder: 'far' | 'near'): string {
+function bvh4SingleWalkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrder: 'far' | 'near', stackStorage: StackStorage): string {
     const closest = kind === 'closest';
+    const stack = walkStackName(closest, stackStorage);
+    const stackDeclaration = stackStorage === 'private' ? `// The stack is the module-private ${stack}.` : 'var stack: array<u32, BVH_SINGLE_STACK_SIZE>;';
     const maskParameter = rayMasks ? ', rayMask: u32' : '';
     const maskArgument = rayMasks ? ', rayMask' : '';
     const name = closest ? 'bvhWalkClosest' : 'bvhWalkAny';
@@ -349,7 +373,7 @@ function bvh4SingleWalkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOr
         : leaf;
     // The box tests take tMax padded until the walk has a hit (BVH_RAY_TMAX_PADDING, wgsl.ts).
     const boxFar = closest ? 'select(best.t * BVH_BOX_EXIT_PADDING, ray.tMax * BVH_RAY_TMAX_PADDING, !best.found)' : 'farthest * BVH_RAY_TMAX_PADDING';
-    const step = bvh4NodeStepWgsl(closest, anyHitOrder, boxFar, leafCall, (info) => `stack[stackSize] = ${info};
+    const step = bvh4NodeStepWgsl(closest, anyHitOrder, boxFar, leafCall, (info) => `${stack}[stackSize] = ${info};
                 stackSize += 1u;`);
     return /* wgsl */ `
 fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
@@ -371,7 +395,7 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
     var instance: BvhInstance;
     var meshVertexBase = 0u;
 
-    var stack: array<u32, BVH_SINGLE_STACK_SIZE>;
+    ${stackDeclaration}
     var stackSize = 0u;
     var current = bvhMakeReference(0u, 0u);   // the top level's root; inside an instance, a mesh node
 
@@ -396,10 +420,10 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
                 let hitRight = rightEntry < BVH_BOX_MISS;
                 if (hitLeft && hitRight) {
                     if (${closest || anyHitOrder === 'near' ? 'leftEntry <= rightEntry' : 'leftEntry > rightEntry'}) {
-                        stack[stackSize] = rightReference;
+                        ${stack}[stackSize] = rightReference;
                         current = leftReference;
                     } else {
-                        stack[stackSize] = leftReference;
+                        ${stack}[stackSize] = leftReference;
                         current = rightReference;
                     }
                     stackSize += 1u;
@@ -420,7 +444,7 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
                 ${rayMasks ? 'if ((bvhInstanceMask(instance) & rayMask) != 0u) {' : '{'}
                     setup = bvhMakeRaySetup(bvhTransformPoint(instance, ray.origin), bvhTransformDirection(instance, ray.direction));
                     meshVertexBase = bvhMeshVertexBase(instance.triangleOffset);
-                    stack[stackSize] = BVH_REF_INSTANCE_MARKER;
+                    ${stack}[stackSize] = BVH_REF_INSTANCE_MARKER;
                     stackSize += 1u;
                     insideInstance = true;
                     current = 0u;
@@ -437,7 +461,7 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
                 return bvhFinishClosest(BvhHit(best.t, best.instance, best.originalIndex, best.barycentrics, best.frontFace, BVH_NO_MATERIAL, vec3f(0.0)), bestRecord, best.slot);` : 'return false;'}
             }
             stackSize -= 1u;
-            let entry = stack[stackSize];
+            let entry = ${stack}[stackSize];
             if (entry == BVH_REF_INSTANCE_MARKER) {
                 insideInstance = false;
                 setup = worldSetup;
@@ -600,8 +624,10 @@ ${region('Closest')}${region('Any')}`;
 }
 
 /** The top-level walk of a wide scene: the binary walk's top level, with the mesh walk at each instance. */
-function topLevelWalkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrder: 'far' | 'near'): string {
+function topLevelWalkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrder: 'far' | 'near', stackStorage: StackStorage): string {
     const closest = kind === 'closest';
+    const stack = walkStackName(closest, stackStorage);
+    const stackDeclaration = stackStorage === 'private' ? `// The stack is the module-private ${stack}.` : 'var stack: array<u32, BVH_STACK_SIZE>;';
     const maskParameter = rayMasks ? ', rayMask: u32' : '';
     const maskArgument = rayMasks ? ', rayMask' : '';
     const name = closest ? 'bvhWalkClosest' : 'bvhWalkAny';
@@ -635,7 +661,7 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
     ${closest ? 'var' : 'let'} boxFarthest = ray.tMax * BVH_RAY_TMAX_PADDING;   // the box tests' farthest (BVH_RAY_TMAX_PADDING, wgsl.ts)
     let boxNearest = ray.tMin - abs(ray.tMin) * BVH_RAY_TMIN_PADDING;   // the box tests' nearest (BVH_RAY_TMIN_PADDING, wgsl.ts)
 
-    var stack: array<u32, BVH_STACK_SIZE>;
+    ${stackDeclaration}
     var stackSize = 0u;
     var current = bvhMakeReference(0u, 0u);
 
@@ -655,10 +681,10 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
             let hitRight = rightEntry < BVH_BOX_MISS;
             if (hitLeft && hitRight) {
                 if (${closest || anyHitOrder === 'near' ? 'leftEntry <= rightEntry' : 'leftEntry > rightEntry'}) {
-                    stack[stackSize] = rightReference;
+                    ${stack}[stackSize] = rightReference;
                     current = leftReference;
                 } else {
-                    stack[stackSize] = leftReference;
+                    ${stack}[stackSize] = leftReference;
                     current = rightReference;
                 }
                 stackSize += 1u;
@@ -685,7 +711,7 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
             return ${closest ? 'bvhFinishClosest(result, hitRecord, hitSlot)' : 'false'};
         }
         stackSize -= 1u;
-        current = stack[stackSize];
+        current = ${stack}[stackSize];
     }
     // Never reached: the loop leaves through the return above, long before its bound (bounded-loop.ts).
     return ${closest ? 'bvhFinishClosest(result, hitRecord, hitSlot)' : 'false'};
@@ -701,11 +727,12 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${closest ? 'BvhHit' : 'bool'} {
  */
 export function wideWalkWgsl(options: WideWalkOptions): string {
     const { format, rayMasks, anyHitOrder, stack, walk, decode } = options;
+    const stackStorage = options.stackStorage ?? 'function';
     const cwbvh = format === 'cwbvh8';
     const single = walk === 'single';
     if (single && cwbvh) throw new RangeError("wideWalk 'single' is for nodeFormat 'bvh4'");
     const walks = single
-        ? `${bvh4SingleWalkWgsl('closest', rayMasks, anyHitOrder)}${bvh4SingleWalkWgsl('any', rayMasks, anyHitOrder)}`
+        ? `${bvh4SingleWalkWgsl('closest', rayMasks, anyHitOrder, stackStorage)}${bvh4SingleWalkWgsl('any', rayMasks, anyHitOrder, stackStorage)}`
         : cwbvh
         ? `${cwbvhMeshWalkWgsl('closest', rayMasks, anyHitOrder, stack)}${cwbvhMeshWalkWgsl('any', rayMasks, anyHitOrder, stack)}`
         : `${bvh4MeshWalkWgsl('closest', rayMasks, anyHitOrder)}${bvh4MeshWalkWgsl('any', rayMasks, anyHitOrder)}`;
@@ -732,10 +759,10 @@ struct BvhMeshHit {
 ${WIDE_BOX_WGSL}
 ${wideEntryWordsWgsl(decode)}
 ${cwbvh ? CWBVH_HIT_BITS_WGSL : ''}
-${single ? '' : meshStackWgsl(format, stack)}
+${stackStorage === 'private' ? privateStacksWgsl(single ? 'BVH_SINGLE_STACK_SIZE' : 'BVH_STACK_SIZE') : ''}${single ? '' : meshStackWgsl(format, stack)}
 ${triangleGroupWgsl('closest', rayMasks)}
 ${triangleGroupWgsl('any', rayMasks)}
 ${walks}
-${single ? '' : `${topLevelWalkWgsl('closest', rayMasks, anyHitOrder)}
-${topLevelWalkWgsl('any', rayMasks, anyHitOrder)}`}`;
+${single ? '' : `${topLevelWalkWgsl('closest', rayMasks, anyHitOrder, stackStorage)}
+${topLevelWalkWgsl('any', rayMasks, anyHitOrder, stackStorage)}`}`;
 }

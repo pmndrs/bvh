@@ -5,6 +5,15 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **`stackStorage: 'function' | 'private'`** (`TraceModuleOptions`, `TraceBatchKernel`; pathtracer #50, P1.11). `'private'` moves the
+  walks' own stack (binary walk, both levels; BVH4 `'single'`; the wide formats' top-level walks) from a function-scope array to
+  one module-private array per query kind (`bvhStackClosest`, `bvhStackAny`), because WGSL zero-fills a function-scope array at
+  every call and Tint writes that fill out (`array<uint, 64> stack = {};` in MSL). The walk resets `stackSize` itself and
+  never reads an entry it has not pushed, so the hits are identical. **Default `'function'`: every generated kernel is
+  byte-identical to before** (35 option sets, closest / any / module, diffed). The nested wide mesh walks already had module-private
+  stacks; the counted walk and the GPU queries keep theirs. On the M5 Pro (provisional, load 2-3 at the lock) it is a wash, 0.93-1.07x per row (medians of 3 quick rounds, Sponza), because
+  Metal does not seem to pay for the fill; D3D12 is where it can matter, so the default waits for the RTX 3060 row
+  (WINDOWS-RUNBOOK section 17).
 - **Closest-hit box tests keep 3 ulp of slack after a hit** (pathtracer #61, P5.rc6): once the walk holds a hit, the boxes' far
   bound was that hit's `t` unpadded, so a triangle one ulp nearer across a shared edge could lose its box to the slab test's own
   rounding (`(box - origin) * inverseDirection` lands a few ulp above the true entry) and the walk returned the farther one.

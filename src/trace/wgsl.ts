@@ -104,10 +104,10 @@ import { closestPointBatchEntryWgsl, queriesWgsl } from './query-wgsl.ts';
 import { countedWalkWgsl, walkCountsTypesWgsl, WALK_COUNTS_BYTES, WALK_COUNTS_WORD } from './walk-counters.ts';
 
 export { WALK_COUNTS_BYTES, WALK_COUNTS_WORD };
-import { wideWalkWgsl, type WideDecode, type WideStack, type WideWalk } from './wgsl-wide.ts';
+import { privateStacksWgsl, wideWalkWgsl, type StackStorage, type WideDecode, type WideStack, type WideWalk } from './wgsl-wide.ts';
 import { isWideNodeFormat } from '../wide-nodes.ts';
 
-export type { WideDecode, WideStack, WideWalk } from './wgsl-wide.ts';
+export type { StackStorage, WideDecode, WideStack, WideWalk } from './wgsl-wide.ts';
 
 /** Where the trace module's bindings land inside a kernel (structurally the same as ddgi's `BindingSlot`). */
 export interface BindingSlot {
@@ -719,8 +719,13 @@ fn bvhFoldedEntry(nearSides: vec3f, farSides: vec3f, tMin: f32, tMax: f32) -> f3
  * `folded` (`quantizedDecode: 'folded'`) swaps the inner-node step and the
  * instance entry for {@link FOLDED_NODE_TEST_WGSL}'s; the rest is the same text.
  */
-function walkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrder: AnyHitOrder = 'far', folded = false): string {
+function walkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrder: AnyHitOrder = 'far', folded = false, stackStorage: StackStorage = 'function'): string {
     const closest = kind === 'closest';
+    // The walk's stack: a function-scope array (zero-filled by WGSL at every call) or one module-private
+    // array per query kind (bvhStackClosest / bvhStackAny, declared once by privateStacksWgsl). Calls never
+    // nest within one kind, and a triangle filter that traces any-hit from a closest walk has its own array.
+    const stack = stackStorage === 'private' ? (closest ? 'bvhStackClosest' : 'bvhStackAny') : 'stack';
+    const stackDeclaration = stackStorage === 'private' ? `// The stack is the module-private ${stack}.` : 'var stack: array<u32, BVH_STACK_SIZE>;';
     // Which child a walk enters first when both are hit (the other is pushed).
     // Closest-hit: the nearer; an exact tie at tMin (the ray starts inside both boxes) goes left, and a
     // tie beyond it (both boxes entered through one shared plane) goes right. Since 2026-11-17
@@ -790,7 +795,7 @@ fn ${name}(ray: BvhRay${maskParameter}) -> ${returnType} {
     ${recordDeclaration}
     ${farDeclaration}
 
-    var stack: array<u32, BVH_STACK_SIZE>;
+    ${stackDeclaration}
     var stackSize = 0u;
     var current = bvhMakeReference(0u, 0u);   // the root of the top level
 
@@ -809,10 +814,10 @@ ${folded ? FOLDED_NODE_TEST_WGSL : EXACT_NODE_TEST_WGSL}            let leftRefe
                 // Closest-hit visits the nearer child first; any-hit the farther one (anyHitOrder
                 // 'far'), the nearer ('near') or the larger ('larger'); see above.
                 if (${leftFirst}) {
-                    stack[stackSize] = rightReference;
+                    ${stack}[stackSize] = rightReference;
                     current = leftReference;
                 } else {
-                    stack[stackSize] = leftReference;
+                    ${stack}[stackSize] = leftReference;
                     current = rightReference;
                 }
                 stackSize += 1u;
@@ -841,7 +846,7 @@ ${folded ? FOLDED_NODE_TEST_WGSL : EXACT_NODE_TEST_WGSL}            let leftRefe
                 );
                 meshVertexBase = bvhMeshVertexBase(instance.triangleOffset);
                 ${folded ? 'bvhEnterMeshNodesFolded(instance.rootNodeOffset, setup);' : 'bvhEnterMeshNodes(instance.rootNodeOffset);'}
-                stack[stackSize] = BVH_REF_INSTANCE_MARKER;
+                ${stack}[stackSize] = BVH_REF_INSTANCE_MARKER;
                 stackSize += 1u;
                 insideInstance = true;
                 current = bvhMakeReference(0u, 0u);
@@ -885,7 +890,7 @@ ${folded ? FOLDED_NODE_TEST_WGSL : EXACT_NODE_TEST_WGSL}            let leftRefe
                 return ${noHitAfterWalk};
             }
             stackSize -= 1u;
-            let entry = stack[stackSize];
+            let entry = ${stack}[stackSize];
             if (entry == BVH_REF_INSTANCE_MARKER) {
                 // The instance's tree is finished; go back to the world-space ray.
                 insideInstance = false;
@@ -1156,6 +1161,19 @@ export interface TraceModuleOptions {
      */
     readonly wideDecode?: WideDecode;
     /**
+     * Where the walks' own stack lives (lever S1, P1.11 of pmndrs/pathtracer#50).
+     * `'function'` (the default): a function-scope array in each walk, which WGSL
+     * zero-fills at every call. `'private'`: one module-private array per query
+     * kind (`bvhStackClosest`, `bvhStackAny`), zero-filled once per invocation;
+     * the walk resets `stackSize` itself and never reads an entry it has not
+     * pushed, so the missing clear changes nothing. Same hits either way.
+     * Covers the binary walk (both levels), the BVH4 `'single'` walk and the wide
+     * formats' top-level walks; the BVH4 / CWBVH8 nested mesh walks already use
+     * module-private stacks (`wideStack`). The counted walk (`counters`) and the
+     * GPU queries keep their function-scope arrays.
+     */
+    readonly stackStorage?: StackStorage;
+    /**
      * Which child any-hit enters first when the ray hits both, compiled in
      * like `rayMasks` (see {@link AnyHitOrder}). Default
      * {@link defaultAnyHitOrder}: `'larger'` for binary nodes, `'far'` for the
@@ -1309,6 +1327,8 @@ export function traceModuleWgsl(options: TraceModuleOptions = {}): string {
     const wideWalk = options.wideWalk ?? 'nested';
     if (wideWalk !== 'nested' && wideWalk !== 'single') throw new RangeError(`traceModuleWgsl: wideWalk must be 'nested' or 'single', got ${String(wideWalk)}`);
     if (wideWalk === 'single' && nodeFormat !== 'bvh4') throw new RangeError("traceModuleWgsl: wideWalk 'single' is for nodeFormat 'bvh4'");
+    const stackStorage = options.stackStorage ?? 'function';
+    if (stackStorage !== 'function' && stackStorage !== 'private') throw new RangeError(`traceModuleWgsl: stackStorage must be 'function' or 'private', got ${String(stackStorage)}`);
     const wideDecode = options.wideDecode ?? 'exact';
     if (wideDecode !== 'exact' && wideDecode !== 'folded') throw new RangeError(`traceModuleWgsl: wideDecode must be 'exact' or 'folded', got ${String(wideDecode)}`);
     if (wideDecode === 'folded' && !wide) throw new RangeError("traceModuleWgsl: wideDecode 'folded' is for nodeFormat 'bvh4' or 'cwbvh8' (quantized nodes: quantizedDecode)");
@@ -1447,8 +1467,8 @@ fn bvhBoxEntry(boxMin: vec3f, boxMax: vec3f, setup: BvhRaySetup, tMin: f32, tMax
 
 ${rayMasks ? INSTANCE_MASK_WGSL : ''}
 ${anyHitOrder === 'larger' ? BOX_HALF_AREA_WGSL : ''}
-${wide ? wideWalkWgsl({ format: nodeFormat, rayMasks, anyHitOrder: anyHitOrder === 'near' ? 'near' : 'far', stack: wideStack, walk: wideWalk, decode: wideDecode }) : `${walkWgsl('closest', rayMasks, 'far', folded)}
-${walkWgsl('any', rayMasks, anyHitOrder, folded)}`}
+${wide ? wideWalkWgsl({ format: nodeFormat, rayMasks, anyHitOrder: anyHitOrder === 'near' ? 'near' : 'far', stack: wideStack, walk: wideWalk, decode: wideDecode, stackStorage }) : `${stackStorage === 'private' ? privateStacksWgsl('BVH_STACK_SIZE') : ''}${walkWgsl('closest', rayMasks, 'far', folded, stackStorage)}
+${walkWgsl('any', rayMasks, anyHitOrder, folded, stackStorage)}`}
 ${rayMasks ? MASKED_TRACE_WGSL : UNMASKED_TRACE_WGSL}
 ${triangleFilter ?? '// bvhTrianglePasses is supplied by the kernel.'}
 ${queriesWgsl({ rayMasks, queries: options.queries ?? false, shapecast: options.shapecast })}${options.counters ? countersWgsl(rayMasks, anyHitOrder, folded) : ''}`;
@@ -1764,6 +1784,8 @@ export interface BatchKernelOptions {
     readonly wideWalk?: WideWalk;
     /** The wide walks' plane decode (`TraceModuleOptions.wideDecode`). Default `'exact'`. */
     readonly wideDecode?: WideDecode;
+    /** The walks' stack storage (`TraceModuleOptions.stackStorage`). Default `'function'`. */
+    readonly stackStorage?: StackStorage;
 }
 
 /** Bytes of the batch kernel's uniform (`BvhBatchParams`, group 1 binding 2, only with ray masks). Padded to 16. */
@@ -1786,7 +1808,7 @@ export function batchKernelWgsl(mode: 'closest' | 'any', options: BatchKernelOpt
     rejectOldPositionalCall('batchKernelWgsl', options);
     const rayMasks = options.rayMasks ?? true;
     const counters = options.counters ?? false;
-    return `${traceModuleWgsl({ traceSlot: options.traceSlot, triangleFilter: options.triangleFilter ?? DEFAULT_TRIANGLE_FILTER_WGSL, rayMasks, triangleLeaves: options.triangleLeaves, positionLayout: options.positionLayout, nodeFormat: options.nodeFormat, anyHitOrder: options.anyHitOrder, quantizedDecode: options.quantizedDecode, counters, wideStack: options.wideStack, wideWalk: options.wideWalk, wideDecode: options.wideDecode })}
+    return `${traceModuleWgsl({ traceSlot: options.traceSlot, triangleFilter: options.triangleFilter ?? DEFAULT_TRIANGLE_FILTER_WGSL, rayMasks, triangleLeaves: options.triangleLeaves, positionLayout: options.positionLayout, nodeFormat: options.nodeFormat, anyHitOrder: options.anyHitOrder, quantizedDecode: options.quantizedDecode, counters, wideStack: options.wideStack, wideWalk: options.wideWalk, wideDecode: options.wideDecode, stackStorage: options.stackStorage })}
 ${batchEntryWgsl(mode, 1, rayMasks, options.hitNormal ?? true, counters, options.wideStack === 'workgroup')}`;
 }
 

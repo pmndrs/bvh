@@ -174,6 +174,50 @@ describe('the walk loops (pmndrs/bvh#3)', () => {
     });
 });
 
+describe('stackStorage (pmndrs/pathtracer#50 P1.11)', () => {
+    const walkVariants: Parameters<typeof traceModuleWgsl>[0][] = [
+        {},
+        { nodeFormat: 'quantized', quantizedDecode: 'folded', rayMasks: false },
+        { triangleLeaves: 'indexed' },
+        { nodeFormat: 'bvh4' },
+        { nodeFormat: 'bvh4', wideWalk: 'single' },
+        { nodeFormat: 'cwbvh8' },
+        { nodeFormat: 'cwbvh8', wideStack: 'workgroup', wideDecode: 'folded' },
+    ];
+
+    it("'function' is the default and changes no byte", () => {
+        for (const options of walkVariants) {
+            expect(traceModuleWgsl({ ...options, stackStorage: 'function' }), JSON.stringify(options)).toBe(traceModuleWgsl(options));
+        }
+        expect(batchKernelWgsl('closest', { stackStorage: 'function' })).toBe(batchKernelWgsl('closest'));
+    });
+
+    it("'private' moves the walks' own stacks to one module-private array per query and keeps the line count", () => {
+        for (const options of walkVariants) {
+            const base = traceModuleWgsl(options);
+            const wgsl = traceModuleWgsl({ ...options, stackStorage: 'private' });
+            const label = JSON.stringify(options);
+            expect(wgsl, label).toMatch(/var<private> bvhStackClosest: array<u32, BVH_(SINGLE_)?STACK_SIZE>;/);
+            expect(wgsl, label).toMatch(/var<private> bvhStackAny: array<u32, BVH_(SINGLE_)?STACK_SIZE>;/);
+            // No function-scope stack is left (the nested mesh walks never had one), and each walk uses its own array.
+            expect(wgsl.replace(/\/\/[^\n]*/g, ''), label).not.toMatch(/\bvar stack:/);
+            expect(wgsl, label).not.toMatch(/\bstack\[/);
+            // The three added declaration lines are the only line-count change (error line numbers stay readable).
+            expect(wgsl.split('\n').length - base.split('\n').length, label).toBe(wgsl.includes('stackStorage \'private\'') ? 3 : 0);
+            // The mesh stacks of the nested wide walks are as before.
+            expect(wgsl.includes('bvhMeshStackClosest'), label).toBe(base.includes('bvhMeshStackClosest'));
+        }
+    });
+
+    it('rejects an unknown value; the counted walk and the queries keep their function-scope stacks', () => {
+        expect(() => traceModuleWgsl({ stackStorage: 'workgroup' as never })).toThrow(/stackStorage/);
+        const counted = traceModuleWgsl({ counters: true, stackStorage: 'private' }).replace(/\/\/[^\n]*/g, '');
+        expect(counted).toMatch(/\bvar stack: array<u32, BVH_STACK_SIZE>;/);
+        const queries = traceModuleWgsl({ queries: true, stackStorage: 'private' }).replace(/\/\/[^\n]*/g, '');
+        expect(queries).toMatch(/\bvar stack: array<u32, BVH_STACK_SIZE>;/);
+    });
+});
+
 describe('the GPU layout version', () => {
     it("is the one the tracer's WGSL was written against", () => {
         // If this fails, @pmndrs/bvh changed its layout: review gpu-layout.ts and the walk in wgsl.ts, then bump TRACER_GPU_LAYOUT_VERSION.
