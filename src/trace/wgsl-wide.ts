@@ -125,7 +125,7 @@ function triangleTestWgsl(kind: 'closest' | 'any', rayMasks: boolean): string {
                     continue;
                 }
             }
-            ${closest ? '*best = BvhMeshHit(true, triangleHit.t, slot, triangleHit.barycentrics, frontFace, hitInstance, triangle.originalIndex);' : 'return true;'}`;
+            ${closest ? '*best = BvhMeshHit(true, triangleHit.t, slot, triangleHit.barycentrics, frontFace, hitInstance, triangle.originalIndex);' : 'blocked = true;\n            break;'}`;
 }
 
 /**
@@ -139,7 +139,7 @@ function triangleGroupWgsl(kind: 'closest' | 'any', rayMasks: boolean): string {
     return /* wgsl */ `
 fn ${closest ? 'bvhTrianglesClosest' : 'bvhTrianglesAny'}(instance: BvhInstance, setup: BvhRaySetup, tMin: f32, ${closest ? 'best: ptr<function, BvhMeshHit>' : 'tMax: f32'}, meshVertexBase: u32, firstSlot: u32, group: u32${maskParameter}) ${closest ? '' : '-> bool '}{
     var bits = group;
-    ${boundedLoopWgsl('bvhBit')}
+    ${closest ? '' : '// Any-hit leaves a flag and `break`s instead of returning from inside the loop (DXC on D3D12 compiles that badly).\n    var blocked = false;\n    '}${boundedLoopWgsl('bvhBit')}
         if (bits == 0u) {
             break;
         }
@@ -150,7 +150,7 @@ fn ${closest ? 'bvhTrianglesClosest' : 'bvhTrianglesAny'}(instance: BvhInstance,
             ${triangleTestWgsl(kind, rayMasks)}
         }
     }
-    ${closest ? '' : 'return false;'}
+    ${closest ? '' : 'return blocked;'}
 }
 `;
 }
@@ -470,7 +470,8 @@ function cwbvhMeshWalkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrd
     const triangles = closest
         ? `bvhTrianglesClosest(instance, setup, tMin, &best, meshVertexBase, instance.triangleOffset + triangleBase, triangleBits${maskArgument});`
         : `if (bvhTrianglesAny(instance, setup, tMin, tMax, meshVertexBase, instance.triangleOffset + triangleBase, triangleBits${maskArgument})) {
-                return true;
+                blocked = true;
+                break;
             }`;
     return /* wgsl */ `
 fn ${closest ? 'bvhMeshClosest' : 'bvhMeshAny'}(instance: BvhInstance, setup: BvhRaySetup, tMin: f32, tMax: f32, meshVertexBase: u32${maskParameter}) -> ${closest ? 'BvhMeshHit' : 'bool'} {
@@ -483,7 +484,7 @@ fn ${closest ? 'bvhMeshClosest' : 'bvhMeshAny'}(instance: BvhInstance, setup: Bv
     let octantInverse4 = octantInverse * 0x01010101u;
     // The root as a group of one (tinybvh): child base 0, hit bit 31 and no inner mask, so it is child 0.
     var ngroup = vec2u(0u, 0x80000000u);
-    ${boundedLoopWgsl('bvhStep')}
+    ${closest ? '' : 'var blocked = false;   // any-hit: a flag and `break`, not a `return` from inside the loop\n    '}${boundedLoopWgsl('bvhStep')}
         // Take the next inner child of the group: the highest hit bit.
         let hits = ngroup.y;
         let childBit = firstLeadingBit(hits);
@@ -526,7 +527,7 @@ fn ${closest ? 'bvhMeshClosest' : 'bvhMeshAny'}(instance: BvhInstance, setup: Bv
         stackSize -= 1u;
         ${pop}
     }
-    return ${closest ? 'best' : 'false'};
+    return ${closest ? 'best' : 'blocked'};
 }
 `;
 }

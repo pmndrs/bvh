@@ -5,6 +5,11 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **Wide any-hit walks leave a flag and `break` instead of returning from inside their loops** (pathtracer issue #30). The
+  triangle-group test (`bvhTrianglesAny`, BVH4 and CWBVH) and the CWBVH mesh walk (`bvhMeshAny`) set `blocked` and `break`
+  out of the nested loops; the function returns once, at the end. Answers are unchanged (hit or miss, same rays); the aim is
+  the CWBVH8 any-hit walk, which ran 2.4-3x slower than the binary walk on Chrome D3D12 (RTX 3060) while closest hits did
+  not. **Not yet measured on D3D12**: the Windows command is in the pull request.
 - **Any-hit rays visit the larger child first by default** (`anyHitOrder: 'larger'`, in place of `'far'`), wherever
   that walk exists: binary nodes, `f32` or quantized. The wide formats and `quantizedDecode: 'folded'` keep `'far'`
   (`defaultAnyHitOrder` says which a module gets). Answers are unchanged; only the work per ray changes. On the RTX
