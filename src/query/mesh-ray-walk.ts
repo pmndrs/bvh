@@ -432,7 +432,7 @@ export class MeshRayWalk {
                     this.hitTriangle = original;
                     this.hitFrontFace = frontFace;
                     closestT = t;
-                    boxFar = t;
+                    boxFar = t * BOX_EXIT_PADDING;
                 }
             }
 

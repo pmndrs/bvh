@@ -5,6 +5,15 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+- **Closest-hit box tests keep 3 ulp of slack after a hit** (pathtracer #61, P5.rc6): once the walk holds a hit, the boxes' far
+  bound was that hit's `t` unpadded, so a triangle one ulp nearer across a shared edge could lose its box to the slab test's own
+  rounding (`(box - origin) * inverseDirection` lands a few ulp above the true entry) and the walk returned the farther one.
+  The bound is now `t * BVH_BOX_EXIT_PADDING` (1.0000004, the same slack the exit side has) in every closest-hit walk (binary,
+  folded, BVH4, CWBVH8, top level, and the CPU walks); the triangle test still keeps `[tMin, tMax]` and the hit exact. It is a
+  conservative box test: it may visit a few more nodes, never fewer. The `tMin` / `tMax` slack that makes a hit exactly AT
+  either bound findable (#4, #7, 0.1.2) is unchanged. The trace oracle re-traces every hit with `tMax` one float below its `t`
+  and fails if anything nearer is still found. **Answers can change** where two triangles tie within an ulp: the nearer is
+  now the one returned.
 - **Wide any-hit walks leave a flag and `break` instead of returning from inside their loops** (pathtracer issue #30). The
   triangle-group test (`bvhTrianglesAny`, BVH4 and CWBVH) and the CWBVH mesh walk (`bvhMeshAny`) set `blocked` and `break`
   out of the nested loops; the function returns once, at the end. Answers are unchanged (hit or miss, same rays); the aim is

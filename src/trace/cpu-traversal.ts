@@ -495,7 +495,7 @@ export function createCpuTracer(scene: CpuTraceScene, options: CpuTracerOptions 
                     hitRecord = instanceRecord;
                     hitSlot = slot;
                     closestT = hit.t;
-                    boxFar = hit.t;
+                    boxFar = hit.t * BOX_EXIT_PADDING;   // a few ulp of slack: a nearer hit across a shared edge may sit one ulp below this one
                     if (stopAtFirstHit) return result;
                 }
             }
