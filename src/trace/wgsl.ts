@@ -768,7 +768,7 @@ function walkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrder: AnyHi
                     hitRecord = instanceRecord;
                     hitSlot = slot;
                     farthest = triangleHit.t;
-                    boxFarthest = triangleHit.t;`
+                    boxFarthest = triangleHit.t * BVH_BOX_EXIT_PADDING;`
         : 'return true;';
     return /* wgsl */ `
 fn ${name}(ray: BvhRay${maskParameter}) -> ${returnType} {

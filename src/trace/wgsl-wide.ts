@@ -302,7 +302,7 @@ function bvh4MeshWalkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOrde
     const maskParameter = rayMasks ? ', rayMask: u32' : '';
     const maskArgument = rayMasks ? ', rayMask' : '';
     // The box tests take tMax padded until the walk has a hit (BVH_RAY_TMAX_PADDING, wgsl.ts).
-    const step = bvh4NodeStepWgsl(closest, anyHitOrder, closest ? 'select(best.t, tMax * BVH_RAY_TMAX_PADDING, !best.found)' : 'tMax * BVH_RAY_TMAX_PADDING', bvh4LeafCall(closest, maskArgument, 'tMax'), (info) => `${stackName}[stackSize] = ${info};
+    const step = bvh4NodeStepWgsl(closest, anyHitOrder, closest ? 'select(best.t * BVH_BOX_EXIT_PADDING, tMax * BVH_RAY_TMAX_PADDING, !best.found)' : 'tMax * BVH_RAY_TMAX_PADDING', bvh4LeafCall(closest, maskArgument, 'tMax'), (info) => `${stackName}[stackSize] = ${info};
                 stackSize += 1u;`);
     return /* wgsl */ `
 fn ${closest ? 'bvhMeshClosest' : 'bvhMeshAny'}(instance: BvhInstance, setup: BvhRaySetup, tMin: f32, tMax: f32, meshVertexBase: u32${maskParameter}) -> ${closest ? 'BvhMeshHit' : 'bool'} {
@@ -348,7 +348,7 @@ function bvh4SingleWalkWgsl(kind: 'closest' | 'any', rayMasks: boolean, anyHitOr
                 }`
         : leaf;
     // The box tests take tMax padded until the walk has a hit (BVH_RAY_TMAX_PADDING, wgsl.ts).
-    const boxFar = closest ? 'select(best.t, ray.tMax * BVH_RAY_TMAX_PADDING, !best.found)' : 'farthest * BVH_RAY_TMAX_PADDING';
+    const boxFar = closest ? 'select(best.t * BVH_BOX_EXIT_PADDING, ray.tMax * BVH_RAY_TMAX_PADDING, !best.found)' : 'farthest * BVH_RAY_TMAX_PADDING';
     const step = bvh4NodeStepWgsl(closest, anyHitOrder, boxFar, leafCall, (info) => `stack[stackSize] = ${info};
                 stackSize += 1u;`);
     return /* wgsl */ `
@@ -507,7 +507,7 @@ fn ${closest ? 'bvhMeshClosest' : 'bvhMeshAny'}(instance: BvhInstance, setup: Bv
         // 2^e from the biased exponent bytes: the bytes are the f32 exponent field.
         let scale = bitcast<vec3f>(vec3u(extractBits(e4, 0u, 8u), extractBits(e4, 8u, 8u), extractBits(e4, 16u, 8u)) << vec3u(23u));
         // Padded until the walk has a hit (BVH_RAY_TMAX_PADDING, wgsl.ts).
-        let tFar = ${closest ? 'select(best.t, tMax * BVH_RAY_TMAX_PADDING, !best.found)' : 'tMax * BVH_RAY_TMAX_PADDING'};
+        let tFar = ${closest ? 'select(best.t * BVH_BOX_EXIT_PADDING, tMax * BVH_RAY_TMAX_PADDING, !best.found)' : 'tMax * BVH_RAY_TMAX_PADDING'};
         // Slots 0-3, then 4-7. Plane words: lo x n2.x|y, lo y n2.z|w, lo z n3.x|y, hi x n3.z|w, hi y n4.x|y, hi z n4.z|w.
         let entryA = bvhWideEntryWords(p, scale, n2.x, n3.z, n2.z, n4.x, n3.x, n4.z, setup, boxNear, tFar);
         let entryB = bvhWideEntryWords(p, scale, n2.y, n3.w, n2.w, n4.y, n3.y, n4.w, setup, boxNear, tFar);
