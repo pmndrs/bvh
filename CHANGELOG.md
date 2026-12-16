@@ -25,11 +25,13 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
   either bound findable (#4, #7, 0.1.2) is unchanged. The trace oracle re-traces every hit with `tMax` one float below its `t`
   and fails if anything nearer is still found. **Answers can change** where two triangles tie within an ulp: the nearer is
   now the one returned.
-- **Wide any-hit walks leave a flag and `break` instead of returning from inside their loops** (pathtracer issue #30). The
-  triangle-group test (`bvhTrianglesAny`, BVH4 and CWBVH) and the CWBVH mesh walk (`bvhMeshAny`) set `blocked` and `break`
-  out of the nested loops; the function returns once, at the end. Answers are unchanged (hit or miss, same rays); the aim is
-  the CWBVH8 any-hit walk, which ran 2.4-3x slower than the binary walk on Chrome D3D12 (RTX 3060) while closest hits did
-  not. **Not yet measured on D3D12**: the Windows command is in the pull request.
+- **Wide any-hit walks have no early exit** (pathtracer issue #30). A hit in the triangle-group test (`bvhTrianglesAny`,
+  BVH4 and CWBVH), the CWBVH mesh walk (`bvhMeshAny`) or the wide top level (`bvhWalkAny`) sets `blocked` and clears that
+  loop's state (`bits`, `ngroup.y`, `stackSize`), so each loop ends through its own exit and the function returns `blocked`
+  once. The cause, from the DXIL: after inlining, the old `return true` left three nested loops in one jump, and DXC on
+  D3D12 compiles that badly. The flag + `break` of the previous entry did not help: DXC threads the flag tests back into the
+  same jump. On the RTX 3060 (Chrome D3D12) the CWBVH8 any-hit walk goes from 2.4-3x slower than the binary walk to about
+  level with it. Answers are unchanged (hit or miss, same rays).
 - **Any-hit rays visit the larger child first by default** (`anyHitOrder: 'larger'`, in place of `'far'`), wherever
   that walk exists: binary nodes, `f32` or quantized. The wide formats and `quantizedDecode: 'folded'` keep `'far'`
   (`defaultAnyHitOrder` says which a module gets). Answers are unchanged; only the work per ray changes. On the RTX
