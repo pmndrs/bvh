@@ -5,6 +5,14 @@ section here gets GitHub's generated notes instead. The longer story, by date, i
 
 ## Unreleased
 
+## 0.1.5
+
+- **Wide any-hit walks no longer leave several loops at once on a hit** (#34; pathtracer #30). The flag + `break` of #31 still
+  compiled to a three-level loop exit in the DXIL (DXC threads the flag tests back into it), which made the CWBVH8 any-hit walk
+  2.5-3x slower than the binary one on Chrome / D3D12. A hit now clears the loop state (`bits`, `ngroup.y`, `stackSize`) so every
+  loop ends through its own exit, and the functions return `blocked` once. CWBVH8 shadow / AO rays go from ~0.3x to ~0.9x of the
+  binary walk on an RTX 3060 Laptop (Chrome, D3D12); hits are unchanged.
+
 ## 0.1.4
 
 - **`stackStorage: 'function' | 'private'`** (`TraceModuleOptions`, `TraceBatchKernel`; pathtracer #50, P1.11). `'private'` moves the
