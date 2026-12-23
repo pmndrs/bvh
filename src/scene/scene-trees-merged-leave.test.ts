@@ -21,6 +21,7 @@ import { HOST_INSTANCE_SOURCE_STAND_IN, HostInstanceTable } from '../../tests/su
 import { SCENE_KERNELS } from '../../tests/support/scene-stand-ins.ts';
 import { gatherMergedRecordsStandIn, gatherStandIn } from '../../tests/support/top-level-gather.ts';
 import { INSTANCE_FLAG, INSTANCE_RECORD_WORDS, INSTANCE_WORD, TOP_HEADER_WORD, TOP_LEVEL_HEADER_WORDS, type NodeFormat, type TriangleLeaves } from '../gpu-layout.ts';
+import { buildLbvhOnCpu } from '../lbvh-cpu.ts';
 import { createCpuTracer, type CpuHit } from '../trace/cpu-traversal.ts';
 import { buildMeshBvhAsync } from '../trace/mesh-bvh-build.ts';
 import type { MeshGeometry } from '../trace/mesh-bvh.ts';
@@ -119,9 +120,9 @@ async function ownScene(options: Partial<SceneTreesOptions> = {}, flagged = fals
     const meshes = geometries.map((geometry) => scene.addMesh(geometry));
     const instances = startingInstances();
     const handles = instances.map((instance) => scene.addInstance({ ...instance, mesh: meshes[instance.meshSlot], static: instance.meshSlot < 4 }));
-    const frame = () => {
+    const frame = (options?: SceneTreesUpdateOptions) => {
         const encoder = gpu.createEncoder();
-        scene.update(encoder);
+        scene.update(encoder, options);
         gpu.submit(encoder);
     };
     frame();
@@ -159,6 +160,100 @@ async function resolvesWithoutUpdate(pool: HeldPool, waiter: Promise<void>): Pro
 const moveOf = (seed: number): Mat4 => randomAffine(createRandom(seed), { extent: 4 });
 
 describe('merged static instances leave their groups', () => {
+    it('switches a reshaped mesh and its group in the edit update with both trees supplied', async () => {
+        const { scene, instances, handles, frame } = await ownScene();
+        scene.replaceMesh(3, GEOMETRIES[1]);
+        scene.placeTree(3, buildLbvhOnCpu(GEOMETRIES[1]));
+        scene.removeInstance(handles[2]);
+        frame({ buildRegroup: (geometry) => buildLbvhOnCpu(geometry) });
+        expect(scene.groupStatus(0).sourceInstances).toEqual([400, 401]);
+        expect(scene.groupStatus(0).builtBy).toBe('app');
+        expect(scene.meshStatus(3).builtBy).toBe('app');
+        expect(await disagreements(scene, [instances[0], instances[1], { ...instances[3], meshSlot: 1 }, instances[4]])).toEqual([]);
+        scene.dispose();
+    });
+
+    it('uses an app tree in the removal update without overwriting its records', async () => {
+        const { scene, handles, frame, instances } = await ownScene();
+        const builds: { tree: ReturnType<typeof buildLbvhOnCpu>; records: ArrayBuffer }[] = [];
+        scene.removeInstance(handles[0]);
+        frame({
+            buildRegroup(geometry, group) {
+                expect(group).toBe(0);
+                const tree = buildLbvhOnCpu(geometry);
+                builds.push({ tree, records: tree.triangles.slice(0) });
+                return tree;
+            },
+        });
+        expect(builds).toHaveLength(1);
+        expect(scene.groupStatus(0).builtBy).toBe('app');
+        expect(scene.counts.regroups).toBe(1);
+        expect(await disagreements(scene, instances.slice(1))).toEqual([]);
+        expect(new Uint8Array(builds[0].tree.triangles)).toEqual(new Uint8Array(builds[0].records));
+        scene.dispose();
+    });
+
+    it('holds the supplied version until the leaving mesh is ready', async () => {
+        const { scene, handles, frame, pool, instances } = await ownScene();
+        pool.holds = (geometry) => geometry === GEOMETRIES[0];
+        scene.setTransform(handles[0], moveOf(70));
+        frame({ buildRegroup: (geometry) => buildLbvhOnCpu(geometry) });
+        await pool.answered();
+        expect(pool.waiting).toBe(1);
+        expect(scene.counts.regroups).toBe(0);
+        expect(await disagreements(scene, instances)).toEqual([]);
+        pool.release();
+        await scene.whenBuilt();
+        frame();
+        expect(scene.groupStatus(0).builtBy).toBe('app');
+        expect(await disagreements(scene, [{ ...instances[0], objectToWorld: moveOf(70) }, ...instances.slice(1)])).toEqual([]);
+        scene.dispose();
+    });
+
+    it('keeps version order when another member leaves during a worker build', async () => {
+        const { scene, handles, frame, instances, pool } = await ownScene();
+        pool.holds = isGroupGeometry;
+        scene.removeInstance(handles[0]);
+        frame();
+        await pool.answered();
+        expect(pool.waiting).toBe(1);
+        scene.removeInstance(handles[1]);
+        const buildRegroup = vi.fn((geometry: MeshGeometry) => buildLbvhOnCpu(geometry));
+        frame({ buildRegroup });
+        expect(buildRegroup).not.toHaveBeenCalled();
+        expect(await disagreements(scene, instances)).toEqual([]);
+        pool.release();
+        await scene.whenBuilt();
+        frame({ buildRegroup });
+        frame({ buildRegroup });
+        expect(buildRegroup).toHaveBeenCalledTimes(1);
+        expect(scene.groupStatus(0).builtBy).toBe('app');
+        expect(scene.groupStatus(0).sourceInstances).toEqual([402, 403]);
+        expect(await disagreements(scene, instances.slice(2))).toEqual([]);
+        scene.dispose();
+    });
+
+    it.each(['decline', 'depth', 'count', 'throw', 'indexed'])('falls back to normal regroup builds (%s)', async (reason) => {
+        const warn = vi.fn();
+        const { scene, handles, frame, instances } = await ownScene({ warn, triangleLeaves: reason === 'indexed' ? 'indexed' : 'records' });
+        scene.removeInstance(handles[0]);
+        const buildRegroup = vi.fn((geometry: MeshGeometry) => {
+            if (reason === 'decline') return null;
+            if (reason === 'throw') throw new Error('builder unavailable');
+            const tree = buildLbvhOnCpu(geometry);
+            return reason === 'depth' ? { ...tree, maxDepth: 999 } : { ...tree, triangleCount: 1 };
+        });
+        frame({ buildRegroup });
+        expect(buildRegroup).toHaveBeenCalledTimes(reason === 'indexed' ? 0 : 1);
+        expect(warn).toHaveBeenCalledTimes(reason === 'indexed' || reason === 'decline' ? 0 : 1);
+        expect(scene.counts.regroups).toBe(0);
+        await scene.whenBuilt();
+        frame();
+        expect(scene.counts.regroups).toBe(1);
+        expect(await disagreements(scene, instances.slice(1))).toEqual([]);
+        scene.dispose();
+    });
+
     const variants: { name: string; nodeFormat: NodeFormat; triangleLeaves: TriangleLeaves }[] = [
         { name: 'f32 nodes, records', nodeFormat: 'f32', triangleLeaves: 'records' },
         { name: 'quantized nodes, records', nodeFormat: 'quantized', triangleLeaves: 'records' },
