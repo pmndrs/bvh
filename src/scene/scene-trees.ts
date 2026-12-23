@@ -717,6 +717,17 @@ export interface SceneTopLevelCounters extends Readonly<GpuTopLevelCounters> {
 /** Options of one {@link SceneTrees.update}. */
 export interface SceneTreesUpdateOptions {
     /**
+     * Supply a tree synchronously for a static group rebuilt because members
+     * left. Called only for binary trees with record leaves, before starting
+     * the replacement builds. The world-space geometry is borrowed for this
+     * call only. Do not mutate it, transfer it, or call back into the scene.
+     * Return a tree for exactly this geometry (as for {@link SceneTrees.placeTree})
+     * or null to use normal builds. Throws and incompatible formats or depths
+     * warn and fall back. Placement still waits for the leaving members.
+     * A closure can share a triangle budget across groups in this update.
+     */
+    readonly buildRegroup?: (geometry: MeshGeometry, group: number) => GpuLayoutMeshBvh | null;
+    /**
      * Timestamps around everything the update records into the encoder (tree
      * copies, quantize and identity passes, refits, growth copies, the top
      * level): `beginningOfPassWriteIndex` is written by a tiny compute pass
@@ -2236,6 +2247,20 @@ export class SceneTrees {
         return this.deforming.requestRebuild(mesh);
     }
 
+    private checkAppTree(state: MeshSlot, layout: GpuLayoutMeshBvh, where: string): void {
+        if (this.wideFormat) throw new RangeError(`${where}: the experimental ${this.wideFormat} scenes take only the trees they build and collapse themselves`);
+        if (layout.triangleCount !== state.triangleCount) throw new RangeError(`${where}: the tree has ${layout.triangleCount} triangles, the mesh ${state.triangleCount}`);
+        const leaves = layout.triangleLeaves ?? 'records';
+        if (leaves !== this.triangleLeaves) throw new RangeError(`${where}: the tree has ${leaves} triangles, the scene holds ${this.triangleLeaves}`);
+        const nodes = layout.nodeFormat ?? 'f32';
+        if (nodes === 'quantized' && this.nodeFormat === 'f32') throw new RangeError(`${where}: a quantized tree needs a quantized scene (this one is f32)`);
+        if (nodes === 'quantized' && state.deforming) throw new RangeError(`${where}: a deforming mesh needs an f32 tree (its refit keeps an f32 copy)`);
+        if (this.triangleLeaves === 'indexed' && this.weld && !state.deforming) {
+            throw new RangeError(`${where}: this indexed scene welds each mesh's vertices, which an app's indexed tree doesn't know; make the scene with weld: false`);
+        }
+        if (layout.maxDepth > this.gpuMaxDepth) throw new RangeError(`${where}: the tree is ${layout.maxDepth} levels deep, more than gpuMaxDepth (${this.gpuMaxDepth})`);
+    }
+
     /**
      * Places a tree the app built itself (a worker's own GPU device, a file,
      * any builder writing the GPU layout) as the mesh's tree from the next
@@ -2268,17 +2293,7 @@ export class SceneTrees {
         if (!state || state.group >= 0) throw new RangeError(`SceneTrees.placeTree: no mesh ${mesh}`);
         if (state.mergedInto !== null) throw new RangeError(`SceneTrees.placeTree: mesh ${mesh} was merged away into static group ${state.mergedInto}; it has no tree of its own`);
         const where = `SceneTrees.placeTree (mesh ${mesh})`;
-        if (this.wideFormat) throw new RangeError(`${where}: the experimental ${this.wideFormat} scenes take only the trees they build and collapse themselves`);
-        if (layout.triangleCount !== state.triangleCount) throw new RangeError(`${where}: the tree has ${layout.triangleCount} triangles, the mesh ${state.triangleCount}`);
-        const leaves = layout.triangleLeaves ?? 'records';
-        if (leaves !== this.triangleLeaves) throw new RangeError(`${where}: the tree has ${leaves} triangles, the scene holds ${this.triangleLeaves}`);
-        const nodes = layout.nodeFormat ?? 'f32';
-        if (nodes === 'quantized' && this.nodeFormat === 'f32') throw new RangeError(`${where}: a quantized tree needs a quantized scene (this one is f32)`);
-        if (nodes === 'quantized' && state.deforming) throw new RangeError(`${where}: a deforming mesh needs an f32 tree (its refit keeps an f32 copy)`);
-        if (this.triangleLeaves === 'indexed' && this.weld && !state.deforming) {
-            throw new RangeError(`${where}: this indexed scene welds each mesh's vertices, which an app's indexed tree doesn't know; make the scene with weld: false`);
-        }
-        if (layout.maxDepth > this.gpuMaxDepth) throw new RangeError(`${where}: the tree is ${layout.maxDepth} levels deep, more than gpuMaxDepth (${this.gpuMaxDepth})`);
+        this.checkAppTree(state, layout, where);
         // Builds not started yet never start; a tinybvh build running is cancelled (its tree would only replace this one).
         if (this.newMeshes.includes(mesh)) state.ownTree = true;
         state.abort?.abort();
@@ -2352,12 +2367,15 @@ export class SceneTrees {
         }
         groups.forEach(({ id }, index) => {
             const state = this.meshes.get(groupKey(id))!;
-            state.ownTree = true;
-            const { tree } = trees[index];
-            // A records group's ids are written into its records as it is placed: into a copy, so the app's tree stays as baked.
-            const bvh = (this.indexed ? tree : { ...tree, triangles: tree.triangles.slice(0) }) as MeshBvh;
-            this.arrived.push({ source: 'tinybvh', slot: state.slot, generation: state.generation, bvh, app: true });
+            this.queueGroupTree(state, trees[index].tree);
         });
+    }
+
+    private queueGroupTree(state: MeshSlot, tree: GpuLayoutMeshBvh): void {
+        // Placement writes the source identities into the records. Leave the app's tree untouched.
+        const bvh = (this.indexed ? tree : { ...tree, triangles: tree.triangles.slice(0) }) as MeshBvh;
+        this.arrived.push({ source: 'tinybvh', slot: state.slot, generation: state.generation, bvh, app: true });
+        state.ownTree = true;
     }
 
     // -----------------------------------------------------------------------
@@ -2487,7 +2505,7 @@ export class SceneTrees {
             this.loadStartedAt ??= performance.now();
             try {
                 // A positions growth past a device limit throws with nothing changed and the meshes still new.
-                this.startBuilds(encoder);
+                this.startBuilds(encoder, options.buildRegroup);
             } catch (error) {
                 failure = error;
             }
@@ -2518,7 +2536,7 @@ export class SceneTrees {
         if (this.regroupsToStart()) {
             failure ??= this.startRegroups();
             try {
-                this.startBuilds(encoder);
+                this.startBuilds(encoder, options.buildRegroup);
             } catch (error) {
                 failure ??= error;
             }
@@ -3175,13 +3193,27 @@ export class SceneTrees {
     // -----------------------------------------------------------------------
 
     /** Starts the GPU batch for the new meshes, then their tinybvh builds, biggest first. */
-    private startBuilds(encoder: GPUCommandEncoder): void {
+    private startBuilds(encoder: GPUCommandEncoder, buildRegroup: SceneTreesUpdateOptions['buildRegroup']): void {
         const now = performance.now();
         const all = this.newMeshes.map((slot) => this.meshes.get(slot)!).filter((state) => state.geometry !== null);
         // Indexed: the positions go in first, while the geometry is still here (tinybvh's build may move it into a worker).
         // A growth past the device limit throws here with nothing changed and the meshes still new, so a later update retries them.
         if (this.positions) this.placePositions(all, encoder);
         this.newMeshes = [];
+        if (buildRegroup && !this.wideFormat && !this.indexed) {
+            for (const state of all) {
+                if (state.ownTree || state.group < 0 || !this.versionsBuilding.has(state.group)) continue;
+                const where = `SceneTrees.update buildRegroup (group ${state.group})`;
+                try {
+                    const tree = buildRegroup(state.geometry!, state.group);
+                    if (tree === null) continue;
+                    this.checkAppTree(state, tree, where);
+                    this.queueGroupTree(state, tree);
+                } catch (error) {
+                    this.warn(`${where}: building normally after ${describe(error)}`);
+                }
+            }
+        }
         // Meshes the app gave a tree before their builds started (placeTree) build nothing.
         for (const state of all) {
             if (!state.ownTree) continue;

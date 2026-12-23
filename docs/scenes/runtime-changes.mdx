@@ -80,6 +80,24 @@ console.log(trees.instanceStatus(statue)); // { mergedInto: 0, leaving: 'changed
 A merged-away mesh that gets a new instance (`addInstance`) gets a tree of its own again; the merged instance stays
 merged. See [Merged static instances](/scenes/merged-static).
 
+### Supplying a replacement group tree
+
+For a small edit, you can build the remaining group's tree during the update. Pass
+`buildRegroup(geometry, group)` in the options to `trees.update`. It runs only for groups rebuilding after members
+leave, in binary scenes with record leaves. The geometry is the remaining members in world space. Use it only for
+the duration of the call. Leave its arrays intact and avoid calling back into the scene.
+
+Return a layout built from exactly that geometry, for example with `buildLbvhOnCpu(geometry)`. As with
+[`placeTree`](/scenes/scene-trees), the caller is responsible for matching the geometry. The scene copies the triangle
+records before writing source identities. A supplied tree reports `groupStatus(group).builtBy` as `'app'` once placed.
+The switch still waits for the leaving meshes and the top level. You can supply a changed mesh's own tree with
+`placeTree` before the update.
+
+The callback runs on the calling thread. Share a budget across the whole update, including individual meshes.
+Return `null` for groups over budget to keep the usual build path. The scene has already assembled the group's
+geometry by then. A thrown error or a rejected triangle count, format or depth produces a warning and uses the
+usual builders too. Omitting the callback keeps the usual behavior.
+
 ## New geometry for a mesh
 
 `replaceMesh(mesh, geometry, options)` gives an existing mesh new geometry: another shape, another triangle count. The
